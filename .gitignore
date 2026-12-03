@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.pyc
+.ruff_cache/
+# Self-test results and local install files
+tests/last_results.txt
+tests/burst_results*/
+tests/card_*/
+tests/map_refine/
+setup/python_path.txt
+unveil_console.log
+# Photoshop action packs are other people's work: add your own copies locally
+Actions/*.zip
+Actions/*.atn
+# Photos and videos never go in this repository
+*.nef
+*.NEF
+*.nrw
+*.cr2
+*.cr3
+*.dng
+*.arw
+*.raf
+*.orf
+*.rw2
+*.jpg
+*.JPG
+*.jpeg
+*.tif
+*.tiff
+*.mp4
+*.avi
+*.mov
+*.MOV
