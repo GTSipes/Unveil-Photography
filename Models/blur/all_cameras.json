@@ -1,0 +1,13 @@
+{
+  "format": "ir-focus-model",
+  "version": 2,
+  "camera": "All cameras",
+  "sensitivity": 23,
+  "weights": null,
+  "bias": 0.0,
+  "norm": null,
+  "trained_on": 0,
+  "note": "",
+  "metrics": {},
+  "analysis_version": 4
+}

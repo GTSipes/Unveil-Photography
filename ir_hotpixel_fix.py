@@ -226,11 +226,11 @@ def grey_world_wb(raw):
     desc = raw.color_desc.decode() if isinstance(raw.color_desc, bytes) else str(raw.color_desc)
     black = np.asarray(raw.black_level_per_channel, np.float64)
     means = {}
-    for i, c in enumerate(desc[:4]):
-        sel = cols[::4, ::4] == i
-        if sel.any():
-            v = vis[::4, ::4][sel].astype(np.float64) - black[i]
-            means.setdefault(c, []).append(max(float(v.mean()), 1e-3))
+    for i in (0, 1):                                  # the four photosites of the 2x2 pattern
+        for j in (0, 1):
+            idx = int(cols[i, j])
+            plane = vis[i::2, j::2][::4, ::4].astype(np.float64) - black[idx]
+            means.setdefault(desc[idx], []).append(max(float(plane.mean()), 1e-3))
     m = {c: float(np.mean(v)) for c, v in means.items()}
     if not all(c in m for c in "RGB"):
         return None
@@ -666,7 +666,6 @@ def write_dng(path, frame, src, wb=None):
 
     # ---- tiny TIFF writer -------------------------------------------------
     BYTE, ASCII, SHORT, LONG, RATIONAL, SRATIONAL = 1, 2, 3, 4, 5, 10
-    size_of = {BYTE: 1, ASCII: 1, SHORT: 2, LONG: 4, RATIONAL: 8, SRATIONAL: 8}
 
     def pack(typ, vals):
         if typ == ASCII:
@@ -772,6 +771,28 @@ def write_dng(path, frame, src, wb=None):
     finally:
         _discard(part)
 
+
+
+def photo_iso(path):
+    """(ISO from EXIF or None, whether the file has camera EXIF at all)."""
+    try:
+        meta = _source_exif(path)
+        iso = meta["exif"].get(34855)
+        iso = iso[0] if isinstance(iso, (tuple, list)) else iso
+        return (int(iso) if iso else None), bool(meta["make"] or meta["model"])
+    except Exception:
+        return None, False
+
+
+def _each_by_iso(args, path):
+    """Per-image detection for high-ISO photos (--detect-each-iso). A camera photo
+    with no ISO in its EXIF counts as high ISO: the D90 leaves it out at its Hi
+    settings (above 3200). Files without camera EXIF don't."""
+    lim = int(getattr(args, "detect_each_iso", 0) or 0)
+    if lim <= 0:
+        return False
+    iso, camera = photo_iso(path)
+    return iso >= lim if iso is not None else camera
 
 
 # =============================================================== diagnostics
@@ -931,7 +952,7 @@ class DiagLog:
         except Exception:
             script_md5 = None
         keep = ("raw_output", "sigma", "min_abs", "max_blob", "raw_min_abs", "raw_max_blob", "each_min_abs",
-                "detect_each", "nr", "nr_chroma", "bright", "raw_border", "recursive", "video_samples",
+                "detect_each", "detect_each_iso", "nr", "nr_chroma", "bright", "raw_border", "recursive", "video_samples",
                 "video_motion", "map", "workers")
         header = {"record": "header", "version": 1, "created": stamp, "script_md5": script_md5,
                   "notes": notes or "", "settings": {k: getattr(args, k, None) for k in keep},
@@ -1508,6 +1529,10 @@ def learn_video_map(frames, args):
 
 
 def _ffmpeg():
+    """ffmpeg: the path Unveil's Settings tab passes in UNVEIL_FFMPEG, or the one on PATH."""
+    p = os.environ.get("UNVEIL_FFMPEG")
+    if p and os.path.isfile(p):
+        return p
     return shutil.which("ffmpeg")
 
 
@@ -1884,6 +1909,8 @@ def missing_outputs(f, args, out_dir, history):
     does not mean the DNG exists). Outputs found where this run would write
     them but missing from the history are added to it."""
     missing = []
+    if history.is_rejected(f):                     # rejected in the Review tab: skip it
+        return missing
     for exp in expected_outputs(f, args, out_dir):
         if history.is_done(f, exp.suffix):
             continue
@@ -1922,11 +1949,15 @@ class History:
         self.entries = {}
         self.owner = {}                                 # output file -> photo that wrote it last
         self.fps = {}                                   # source path -> fingerprint (this run)
+        self.rejected = {}                              # fingerprint -> True/False (Review tab)
         try:
             with open(self.path, encoding="utf-8") as fh:
                 for line in fh:
                     try:
                         e = json.loads(line)
+                        if "rejected" in e:                     # a keep/reject decision, not an output
+                            self.rejected[e["fp"]] = bool(e["rejected"])
+                            continue
                         self.entries[(e["fp"], Path(e["output"]).suffix.lower())] = e
                         self.owner[e["output"]] = e["fp"]       # last photo written to that name
                     except Exception:
@@ -1950,6 +1981,37 @@ class History:
         e = self.entries.get((fp, suffix.lower()))
         # a same-named photo from another camera folder may have overwritten it since
         return bool(e) and self.owner.get(e["output"]) == fp and (self.out_dir / e["output"]).is_file()
+
+    def is_rejected(self, f):
+        """Rejected in the Review tab (e.g. blurry): never cleaned into this folder again."""
+        return self.rejected.get(self.fp(f), False)
+
+    def set_rejected(self, f, rejected=True, reason=""):
+        fp = self.fp(f)
+        if not fp:
+            return
+        import datetime
+        self.rejected[fp] = bool(rejected)
+        e = {"fp": fp, "source": Path(f).name, "rejected": bool(rejected), "reason": reason,
+             "when": datetime.datetime.now().isoformat(timespec="seconds")}
+        try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(e) + "\n")
+        except OSError:
+            pass
+
+    def outputs_of(self, f):
+        """The cleaned copies of this photo that are still in the output folder
+        (only files this photo wrote - never a same-named photo's copy)."""
+        fp = self.fp(f)
+        out = []
+        for (efp, _), e in self.entries.items():
+            if efp == fp and self.owner.get(e["output"]) == fp:
+                p = self.out_dir / e["output"]
+                if p.is_file():
+                    out.append(p)
+        return sorted(out)
 
     def owned_by_other(self, f, dst):
         """Is this output file the cleaned copy of a *different* photo (same name,
@@ -2050,7 +2112,7 @@ def fix_one(f, maps, args, out_dir):
             hot_now = intermittent_raw(fr, im & ~mask)
             n_int = int(hot_now.sum())
             mask |= hot_now
-        if args.detect_each or m is None:
+        if args.detect_each or m is None or _each_by_iso(args, f):
             if m is None:
                 print(f"  {label}: no map for {fr.key}, using per-image detection")
             mask |= detect_raw(fr, args.sigma, args.each_min_abs, args.raw_max_blob)
@@ -2108,7 +2170,7 @@ def fix_one(f, maps, args, out_dir):
             hot_now = intermittent_rgb(rgb, im) & ~core
             n_int = int(cv2.connectedComponents(hot_now.astype(np.uint8))[0] - 1)
             core |= hot_now
-        if args.detect_each or m is None:
+        if args.detect_each or m is None or _each_by_iso(args, f):
             if m is None:
                 print(f"  {label}: no map for this image size, using per-image detection")
             core |= detect_rgb(rgb, args.sigma, args.min_abs, args.max_blob)
@@ -2443,6 +2505,9 @@ def build_parser():
         sp.add_argument("--radius", type=int, default=3, help="[JPEG/TIFF] inpaint radius")
         sp.add_argument("--detect-each", action="store_true",
                         help="also fix per-image outliers not in the map (recommended for exposures over ~1 s)")
+        sp.add_argument("--detect-each-iso", type=int, default=0, metavar="ISO",
+                        help="also fix per-image outliers in photos shot at this ISO or higher "
+                             "(high ISO adds random hot pixels a map can't know about; 0 = off)")
         sp.add_argument("--each-min-abs", type=float, default=0.03,
                         help="[RAW] --detect-each threshold as a fraction of sensor range (stricter than training)")
         sp.add_argument("--debug", action="store_true", help="write repair masks")

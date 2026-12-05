@@ -1,0 +1,69 @@
+{
+  "format": "ir-focus-model",
+  "version": 2,
+  "camera": "NIKON D90",
+  "sensitivity": 100.0,
+  "weights": {
+    "score": -1.65271,
+    "top3": -1.80859,
+    "median": -1.8445,
+    "frac_sharp": -1.19054,
+    "textured": 1.62107,
+    "anisotropy": 0.96776,
+    "structure": -0.18221,
+    "log_gain": 1.98189,
+    "dark_frac": 0.11077,
+    "score_sq": 0.59912
+  },
+  "bias": -1.33983,
+  "norm": {
+    "score": [
+      0.62434,
+      0.33033
+    ],
+    "top3": [
+      0.6268,
+      0.32827
+    ],
+    "median": [
+      0.50205,
+      0.32398
+    ],
+    "frac_sharp": [
+      0.3278,
+      0.3682
+    ],
+    "textured": [
+      0.60995,
+      0.27543
+    ],
+    "anisotropy": [
+      0.19577,
+      0.21305
+    ],
+    "structure": [
+      0.56505,
+      0.18295
+    ],
+    "log_gain": [
+      0.41353,
+      0.42215
+    ],
+    "dark_frac": [
+      0.30927,
+      0.32284
+    ],
+    "score_sq": [
+      0.49892,
+      0.40036
+    ]
+  },
+  "trained_on": 7817,
+  "note": "Trained Dec 2026 on 1,287 NIKON D90 photos from 122NCD90 and 123NCD90 (full-spectrum conversion): photos as taken (fine), 49 photos checked by eye (13 blurry, 36 sharp or not-to-flag), plus synthetic out-of-focus (disk blur >= 4 px at 1000 px) and motion-blur (>= 20 px) copies (blurry) and slightly softened copies (fine).",
+  "metrics": {
+    "train_accuracy": 0.9513,
+    "positives": 4114,
+    "negatives": 3703
+  },
+  "analysis_version": 4
+}

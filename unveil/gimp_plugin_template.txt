@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unveil - GIMP 3 plugin: File > Send back to Unveil.
+
+Saves a flattened copy of the image next to the file it was opened from, as
+<name>_gimp.tif (16-bit if the image is), and hands it to Unveil, which opens
+it in its Develop tab. The file GIMP opened is never overwritten.
+
+Installed by Unveil (Settings > GIMP); the paths below were filled in then.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version("Gimp", "3.0")
+from gi.repository import Gimp, GLib, Gio  # noqa: E402
+
+INBOX = @@INBOX@@
+HEARTBEAT = @@HEARTBEAT@@
+LAUNCH = @@LAUNCH@@
+PROC = "unveil-send-back"
+
+
+def _source_path(image):
+    for getter in ("get_imported_file", "get_exported_file", "get_file"):
+        fn = getattr(image, getter, None)
+        if fn is None:
+            continue
+        try:
+            f = fn()
+        except Exception:
+            f = None
+        if f is not None and f.get_path():
+            return f.get_path()
+    return None
+
+
+def _target(src):
+    if src:
+        base, ext = os.path.splitext(src)
+        if base.endswith("_gimp") and ext.lower() in (".tif", ".tiff"):
+            return src                         # re-editing a returned copy: update it
+        out = base + "_gimp.tif"
+        k = 2
+        while os.path.exists(out):             # never over an earlier edit of the same photo
+            out = f"{base}_gimp_{k}.tif"
+            k += 1
+        return out
+    folder = os.path.join(os.path.dirname(INBOX), "gimp_returns")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, time.strftime("untitled_%Y%m%d_%H%M%S_gimp.tif"))
+
+
+def _unveil_running():
+    try:
+        with open(HEARTBEAT, encoding="utf-8") as fh:
+            return time.time() - float(json.load(fh).get("time", 0)) < 20
+    except Exception:
+        return False
+
+
+class UnveilSendBack(Gimp.PlugIn):
+    def do_query_procedures(self):
+        return [PROC]
+
+    def do_set_i18n(self, name):
+        return False
+
+    def do_create_procedure(self, name):
+        proc = Gimp.ImageProcedure.new(self, name, Gimp.PDBProcType.PLUGIN, self.run, None)
+        proc.set_image_types("*")
+        proc.set_menu_label("Send back to _Unveil")
+        proc.add_menu_path("<Image>/File/")
+        proc.set_documentation("Save a copy and open it in Unveil",
+                               "Saves a flattened copy as <name>_gimp.tif next to the file and opens it "
+                               "in Unveil's Develop tab. The original file is not overwritten.", name)
+        proc.set_attribution("Unveil", "Unveil", "2026")
+        return proc
+
+    def run(self, procedure, run_mode, image, drawables, config, data):
+        try:
+            src = _source_path(image)
+            out = _target(src)
+            dup = image.duplicate()
+            dup.flatten()
+            Gimp.file_save(Gimp.RunMode.NONINTERACTIVE, dup, Gio.File.new_for_path(out), None)
+            dup.delete()
+            entry = {"path": out, "source": src, "when": time.strftime("%Y-%m-%d %H:%M:%S")}
+            os.makedirs(os.path.dirname(INBOX), exist_ok=True)
+            with open(INBOX, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
+            if _unveil_running():
+                Gimp.message(f"Sent to Unveil: {os.path.basename(out)}")
+            else:
+                kw = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+                subprocess.Popen(LAUNCH + [out], **kw)
+                Gimp.message(f"Saved {os.path.basename(out)} and started Unveil with it.")
+        except Exception as e:
+            return procedure.new_return_values(Gimp.PDBStatusType.EXECUTION_ERROR,
+                                               GLib.Error(f"Send back to Unveil failed: {e}"))
+        return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
+
+
+Gimp.main(UnveilSendBack.__gtype__, sys.argv)

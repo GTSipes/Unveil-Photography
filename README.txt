@@ -1,0 +1,60 @@
+Unveil 1.0 - clean, review, develop and colour infrared photos and videos
+=========================================================================
+Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
+TIFF and video files).
+
+Setting up on a computer (Windows 10/11)
+  1. Copy this whole Unveil folder anywhere you like (e.g. Documents\Unveil).
+  2. Double-click Install.bat. It:
+       - finds Python 3.10+ or offers to install Python 3.13 (with winget),
+       - installs the libraries Unveil needs (requirements.txt),
+       - offers ffmpeg (videos with sound), Darktable and GIMP (all optional),
+       - makes Start menu / desktop shortcuts called Unveil,
+       - checks that everything loads.
+  3. Start Unveil from the shortcut, or double-click Start_Unveil.bat.
+  Run Install.bat again whenever you like (after moving the folder, to update
+  the libraries, or to add the optional programs later).
+
+Setting up on Linux (Fedora, also Debian/Ubuntu)
+  In a terminal in this folder:  bash install.sh   (see README-Linux.md)
+
+What's in this folder
+  Install.bat           Windows setup (see above)          install.sh / uninstall.sh  Linux
+  Start_Unveil.bat      start Unveil (no console window)
+  Run_Unveil_debug.bat  start Unveil with a console log (unveil_console.log) for problems
+  Run_tests.bat         self-test (about a minute; photos and settings untouched)
+  Unveil.pyw            the program            unveil\  its windows and tabs
+  ir_hotpixel_fix.py    hot-pixel cleaning engine (also works from the command line)
+  ir_color.py           colour engine: looks, Aerochrome film map, Photoshop actions
+  ir_focus.py           blur check and per-camera blur models
+  hotpixels_D90.npz     the D90's hot-pixel map
+  Models\               face model (blur check) and starting blur models (Models\blur)
+  Actions\              free Photoshop action packs (Kolari, Rob Shea) for Develop
+  setup\                the installer's helper (install_unveil.py)
+  requirements.txt      the Python libraries
+
+Your settings and data
+  Settings, looks, the cleaning queue, blur models and your Keep/Delete answers,
+  remembered Develop settings and thumbnails live in %APPDATA%\IR Hotpixel Cleaner
+  (Linux: ~/.config/ir-hotpixel-cleaner), not in this folder. A new computer starts
+  with the blur models shipped in Models\blur. To bring everything across, copy that
+  data folder to the same place on the new computer (Unveil closed). Ratings and
+  colour labels are in .xmp files next to your photos, so they travel with them.
+
+Tabs (hover over a tab for a reminder)
+  Library   browse folders; cleaned / blurry / edited status; filter tags, ratings,
+            labels; import from a memory card; Clean selected; Develop selected
+  Clean     remove hot pixels into the output folder (photos and videos); queue; watch
+  Review    blur check, missed focus, soft burst frames; Keep/Delete; train per camera
+  Develop   colour a photo or video; save full size; Send to GIMP and back
+  Combine   blend two shots (UV + visible, IR + visible), lined up automatically
+  Settings  outside programs (Darktable, GIMP, ffmpeg), GIMP plugin, data and logs
+
+Videos (AVI, MOV, MP4)
+  Clean the video in the Clean tab, then open it in Develop (the cleaned copy is
+  used automatically). The Frame slider picks which moment you see; Save video
+  as... gives every frame the same look, measured once over the whole clip so the
+  colours don't flicker. With ffmpeg: H.264 MP4 with sound; without: no sound.
+
+Your original photos are never changed. Deleting in Review only sends cleaned
+copies to the Recycle Bin.
