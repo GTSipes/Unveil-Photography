@@ -14,7 +14,8 @@ from .core import C, H
 SAVE_FORMATS = {"TIFF (16-bit)": ".tif", "JPEG": ".jpg", "PNG (16-bit)": ".png"}
 RAW_ENGINES = {"Unveil (fast)": "unveil", "Darktable": "darktable"}
 DT_BASE_EV = 1.0                  # same as Develop: Darktable's plain render is ~1 stop darker
-PER_PHOTO = ("wb", "temp", "tint", "exposure")     # belong to one photo, not to a look
+PER_PHOTO = ("wb", "temp", "tint", "exposure",      # belong to one photo, not to a look
+             "spots", "spots_ref", "angle", "crop", "aspect")
 
 # where each photo's settings come from
 OWN_ELSE_CURRENT = "own_else_current"   # its own saved settings, otherwise the current Develop settings
@@ -118,6 +119,7 @@ def develop_one(src, settings, out, hotpixel_map=None, dt=None, stop=None):
         params["exposure"] = 0.0                       # Darktable applied it already
     else:
         img, _ = C.load_photo(src, hotpixel_map, raw_wb=raw_wb)
+    img = prepare(img, params, src)
     steps = C.build_steps(params, settings.get("steps") or [])
     h, w = img.shape[:2]
     s = min(1.0, 900 / max(w, h))
@@ -127,6 +129,13 @@ def develop_one(src, settings, out, hotpixel_map=None, dt=None, stop=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     C.save_result(out, result, src)
     return out
+
+
+def prepare(img, params, src):
+    """Spots, sensor dust (if the dust map is on) and straighten/crop - exactly as Develop."""
+    from . import dustmap as DM
+    dust = DM.spots_for(img, src) if params.get("auto_dust") else []
+    return C.prepare(img, params, dust)
 
 
 def develop_many(todo, hotpixel_map=None, dt=None, stop=None, progress=None):

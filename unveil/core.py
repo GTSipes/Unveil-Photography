@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "Unveil"
-VERSION = "1.0"
+VERSION = "1.1"
 HERE = Path(__file__).resolve().parent.parent          # the program folder
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -21,6 +21,7 @@ if str(HERE) not in sys.path:
 import ir_hotpixel_fix as H  # noqa: E402
 import ir_color as C  # noqa: E402
 import ir_focus as F  # noqa: E402,F401
+import ir_retouch as R  # noqa: E402,F401
 
 
 from . import cleaner_logic as L  # noqa: E402

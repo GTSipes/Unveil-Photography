@@ -463,6 +463,299 @@ def _():
     assert CL.build_args(dict(s, detect_each_iso=0), set_global=False).detect_each_iso == 0
 
 
+def _sky(w, h, seed=0, noise=0.006):
+    """A plain, slightly cloudy sky (float RGB): where dust shows best."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = 0.35 + 0.25 * yy / h + 0.05 * np.sin(xx / (w / 6) + seed)
+    cl = cv2.resize(cv2.GaussianBlur(rng.random((max(2, h // 16), max(2, w // 16))).astype(np.float32), (0, 0), 3), (w, h))
+    img = np.dstack([base * 0.9 + 0.2 * cl, base + 0.2 * cl, base * 1.1 + 0.2 * cl]).astype(np.float32)
+    return np.clip(img + rng.normal(0, noise, img.shape).astype(np.float32), 0, 1)
+
+
+DUST = [(0.2, 0.3, 0.004, 0.06), (0.7, 0.25, 0.006, 0.04), (0.5, 0.65, 0.003, 0.08), (0.85, 0.8, 0.005, 0.05)]
+
+
+def _dusty(img, o=1):
+    """Sensor dust (fixed on the sensor) added to an upright photo shot with EXIF orientation o."""
+    import ir_retouch as R
+    su = R.unorient(img, o)
+    h, w = su.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    att = np.ones((h, w), np.float32)
+    for u, v, rf, a in DUST:
+        r = rf * max(w, h)
+        att *= 1 - a * np.exp(-((xx - u * w) ** 2 + (yy - v * h) ** 2) / (2 * (r * 0.5) ** 2))
+    return C.orient(su * att[..., None], o)
+
+
+@check("retouch: heal, clone and dust lift work at any photo size and shape")
+def _():
+    import ir_retouch as R
+    notes = []
+    for w, h in ((640, 480), (801, 1203), (3000, 2000)):
+        f = _sky(w, h, 1)
+        f8 = (f * 255 + 0.5).astype(np.uint8)
+        dirty = f.copy()
+        r = max(4, int(0.01 * max(w, h)))
+        cx, cy = w // 3, h // 2
+        cv2.circle(dirty, (cx, cy), r, (0.02, 0.02, 0.02), -1)
+        d16 = (dirty * 65535 + 0.5).astype(np.uint16)
+        sx, sy = R.find_source(d16, cx, cy, r * 1.2)
+        assert (sx - cx) ** 2 + (sy - cy) ** 2 > (2 * r) ** 2, "source overlaps the spot"
+        spot = {"x": cx - w / 2, "y": cy - h / 2, "r": r * 1.2, "sx": sx - w / 2, "sy": sy - h / 2}
+        sl = (slice(cy - r, cy + r), slice(cx - r, cx + r))
+        for kind in ("heal", "clone"):
+            out = C.to_float(R.apply_spots(d16, [dict(spot, kind=kind)], (w, h)))
+            err = float(np.abs(out[sl] - f[sl]).mean())
+            assert err < 0.03, f"{kind} {w}x{h}: error {err:.3f}"
+        # the same spot list on a copy developed a few pixels smaller / half size
+        for k in (0.995, 0.5):
+            ww, hh = int(w * k), int(h * k)
+            small = cv2.resize(d16, (ww, hh), interpolation=cv2.INTER_AREA)
+            out = R.apply_spots(small, [dict(spot, kind="heal")], (w, h))
+            assert out.shape == small.shape and out.dtype == small.dtype
+        # a dust shadow: lifted, detail kept
+        dd = _dusty(f)
+        dx, dy = DUST[0][0] * w, DUST[0][1] * h
+        rr = DUST[0][2] * max(w, h)
+        fix = R.apply_spots(dd, [{"x": dx - w / 2, "y": dy - h / 2, "r": rr, "kind": "dust"}], (w, h))
+        sl = (slice(int(dy - rr), int(dy + rr) + 1), slice(int(dx - rr), int(dx + rr) + 1))
+        e0, e1 = float(np.abs(dd[sl] - f[sl]).mean()), float(np.abs(fix[sl] - f[sl]).mean())
+        assert e1 < e0 * 0.6, f"dust lift {w}x{h}: {e0:.4f} -> {e1:.4f}"
+        # untouched photo stays identical when there's nothing to do
+        assert R.apply_spots(f8, [], None) is f8
+        notes.append(f"{w}x{h}")
+    return ", ".join(notes)
+
+
+@check("retouch: dust map from several photos, any orientation, used on others")
+def _():
+    import ir_retouch as R
+    from unveil import dustmap as DM
+    w, h = 1800, 1200
+    b = R.DustMapBuilder()
+    for i in range(6):
+        o = 6 if i % 3 == 0 else 1                     # some shot in portrait
+        up = C.orient(_sky(w, h, i + 10), o)
+        assert b.add(_dusty(up, o), o)
+    assert not b.add(_sky(1000, 1000, 3), 1), "a photo of another size was added"
+    res = b.result()
+    found = [(s["x"] + w / 2, s["y"] + h / 2) for s in res["spots"]]
+    hits = sum(any(abs(x - u * w) < 6 and abs(y - v * h) < 6 for x, y in found) for u, v, _, _ in DUST)
+    assert hits == len(DUST) and len(found) == len(DUST), f"found {len(found)}, {hits} of {len(DUST)} real"
+    m = {"camera": "TEST CAM", "size": res["size"], "photos": res["photos"], "spots": res["spots"], "made": "now"}
+    DM.save({"maps": [m]})
+    # a new portrait photo (EXIF orientation 8) gets the spots in the right place
+    up = C.orient(_sky(w, h, 99), 8)
+    dirty = _dusty(up, 8)
+    sp = R.dust_spots_for(DM.find_map(*up.shape[1::-1], 8, "TEST CAM"), up.shape[1], up.shape[0], 8)
+    fixed = R.apply_spots(dirty, [], None, sp)
+    before, after = float(np.abs(dirty - up).mean()), float(np.abs(fixed - up).mean())
+    assert after < before * 0.6, f"{before:.5f} -> {after:.5f}"
+    # the same photo after it lost its orientation tag (e.g. a cleaned TIFF): found by looking
+    sp2 = DM.spots_for(dirty, None, o=1, model="TEST CAM")
+    assert len(sp2) == len(sp) and all(abs(a[0] - b2[0]) < 1 and abs(a[1] - b2[1]) < 1 for a, b2 in zip(sp, sp2))
+    assert DM.find_map(640, 480, 1, "TEST CAM") is None
+    return f"{len(found)} of {len(DUST)} dust spots, {before / max(after, 1e-9):.1f}x less dust"
+
+
+@check("retouch: straighten, crop and detail steps (strips match the whole photo)")
+def _():
+    import ir_retouch as R
+    img = (np.clip(_sky(1500, 1000, 4) + C.to_float(scene(1500, 1000, 4)) * 0.3, 0, 1) * 65535).astype(np.uint16)
+    p = C.default_params()
+    p.update(angle=3.0, crop=None, spots_ref=[1500, 1000])
+    out = C.prepare(img, p)
+    k = R.inscribed_scale(1500, 1000, 3.0)
+    assert abs(out.shape[1] - 1500 * k) < 3 and abs(out.shape[0] - 1000 * k) < 3, out.shape
+    p.update(angle=0.0, crop=[0.1, 0.2, 0.6, 0.9])
+    assert C.prepare(img, p).shape[:2] == (700, 750)
+    pt = C.prepare(np.ascontiguousarray(img.transpose(1, 0, 2)), p)
+    assert pt.shape[:2] == (1500, 1000), "a crop made on a landscape photo was used on a portrait one"
+    for ang in (0, 4.5, -20):
+        c = R.auto_crop(1500, 1000, ang)
+        assert R.crop_inside(1500, 1000, ang, c)
+        assert R.crop_inside(1500, 1000, ang, R.fit_crop(1500, 1000, ang, [0, 0, 1, 1]))
+    # auto straighten: a tilted horizon
+    hz = np.full((1000, 1500, 3), 0.7, np.float32)
+    hz[550:] = 0.3
+    M = cv2.getRotationMatrix2D((750, 500), 2.5, 1)
+    tilted = cv2.warpAffine(hz, M, (1500, 1000), borderMode=cv2.BORDER_REFLECT)
+    a = R.auto_straighten(tilted)
+    assert a is not None and abs(a - 2.5) < 0.3, a
+    # detail steps: same result in strips (as saving does) and on the whole photo
+    q = dict(C.default_params(), nr_lum=50, nr_color=50, sharpen=80, sharpen_mask=30, clarity=50,
+             texture=40, dehaze=40, mixer=C.SWAP_RB, auto_levels=True)
+    steps = C.build_steps(q)
+    an = C.to_float(cv2.resize(img, (900, 600), interpolation=cv2.INTER_AREA))
+    ctx = C.measure(steps, an, 1500)
+    strips = C.render_full(img, steps, ctx, rows=200)
+    whole = C.run_steps(C.to_float(img), steps, dict(ctx, scale=1.0, full_width=1500))
+    diff = float(np.abs(strips - whole).max())
+    assert diff < 1e-4, f"strips differ by {diff}"
+    # neutral detail sliders change nothing
+    assert not [s for s in C.build_steps(C.default_params()) if s["op"] in
+                ("noise_reduction", "sharpen", "local_contrast", "dehaze")]
+    return f"auto straighten {a:+.2f} (true +2.50)"
+
+
+@check("retouch: layered .ora for GIMP / Krita, cropped saves keep the right size")
+def _():
+    import zipfile
+    import ir_retouch as R
+    a = _sky(320, 200, 5)
+    m = R.spot_mask(320, 200, [(100, 80, 10)])
+    f = TMP / "layers.ora"
+    R.save_ora(f, [("Final", a, True), ("Before", a * 0.5, False), ("Spots", m, False)])
+    z = zipfile.ZipFile(f)
+    assert z.namelist()[0] == "mimetype" and z.read("mimetype") == b"image/openraster"
+    assert z.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+    xml = z.read("stack.xml").decode()
+    assert xml.count("<layer ") == 3 and 'visibility="hidden"' in xml
+    lay = cv2.imdecode(np.frombuffer(z.read("data/layer0.png"), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert lay.dtype == np.uint16 and lay.shape == (200, 320, 3)
+    msk = cv2.imdecode(np.frombuffer(z.read("data/layer2.png"), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert msk.shape == (200, 320, 4) and msk[80, 100, 3] > 60000 and msk[5, 5, 3] == 0
+    t = C.save_result(TMP / "crop.tif", a[20:150, 30:300])
+    back = cv2.imread(str(t), cv2.IMREAD_UNCHANGED)
+    assert back.shape == (130, 270, 3) and back.dtype == np.uint16
+
+
+@check("develop selected: spots, dust map and crop go along")
+def _():
+    from unveil import batch as BT
+    from unveil import dustmap as DM
+    d = TMP / "batch_rt"
+    d.mkdir(exist_ok=True)
+    src = d / "SKY_0001.png"
+    sky = _sky(900, 600, 7)
+    cv2.imwrite(str(src), cv2.cvtColor((_dusty(sky) * 65535).astype(np.uint16), cv2.COLOR_RGB2BGR))
+    b = __import__("ir_retouch").DustMapBuilder()
+    for i in range(4):
+        b.add(_dusty(_sky(900, 600, 20 + i)))
+    res = b.result()
+    DM.save({"maps": [{"camera": "", "size": res["size"], "photos": 4, "spots": res["spots"], "made": "now"}]})
+    p = C.default_params()
+    p.update(auto_dust=True, crop=[0.0, 0.0, 0.5, 1.0], spots_ref=[900, 600],
+             spots=[{"x": -300, "y": 0, "r": 8, "kind": "dust"}])
+    s = {"params": p, "steps": [], "look": "Original (no changes)", "raw_wb": "As shot (camera)",
+         "engine": "Unveil (fast)", "highlights": ""}
+    out = BT.develop_one(src, s, d / "out.tif")
+    img = cv2.imread(str(out), cv2.IMREAD_UNCHANGED)
+    assert img.shape[:2] == (600, 450), img.shape
+    got = C.to_float(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    u, v, rf, _ = DUST[0]
+    x, y, r = int(u * 900), int(v * 600), int(rf * 900)
+    sl = (slice(y - r, y + r), slice(x - r, x + r))
+    e0 = float(np.abs(_dusty(sky)[sl] - sky[sl]).mean())
+    e1 = float(np.abs(got[sl] - sky[sl]).mean())
+    assert e1 < e0 * 0.6, f"dust {e0:.4f} -> {e1:.4f}"
+    # another photo with "current settings for all": its own spots and crop aren't copied
+    other = BT.settings_for(d / "x.png", None, s, BT.CURRENT_ALL)
+    assert other["params"]["crop"] is None and other["params"]["spots"] == [] and other["params"]["auto_dust"]
+
+
+@check("develop tab: spots, crop, detail, histogram and layered save (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets, QtCore
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    import zipfile
+    from unveil.app import MainWindow
+    from unveil import develop_store as DS
+
+    def wait(cond, secs=30):
+        t = time.time()
+        while time.time() - t < secs:
+            app.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    d = TMP / "devtab"
+    d.mkdir(exist_ok=True)
+    f = d / "PORTRAIT_01.png"
+    pic = np.clip(_sky(600, 900, 3) * 0.8 + C.to_float(scene(600, 900, 3)) * 0.2, 0, 1)
+    dirty = pic.copy()
+    cv2.circle(dirty, (300, 300), 9, (0.0, 0.0, 0.0), -1)
+    cv2.imwrite(str(f), cv2.cvtColor((dirty * 65535).astype(np.uint16), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    try:
+        dv = w.develop
+        dv.load(f)
+        assert wait(lambda: not dv.loading and dv.base is not None), "photo didn't open"
+        assert dv.src.shape[:2] == (900, 600), dv.src.shape
+        dv.size_row.set_value(12)
+        dv.toggle_spot_tool(True)
+        assert dv.canvas.tool is dv.spot_tool
+        tok = dv.prep_token
+        dv.add_spot(300, 300)
+        assert len(dv.params["spots"]) == 1 and "sx" in dv.params["spots"][0]
+        assert wait(lambda: dv.prep_token == tok + 1 and dv.src is not dv.base), "spot not applied"
+        fixed = C.to_float(dv.src)
+        e0 = float(np.abs(dirty[294:306, 294:306] - pic[294:306, 294:306]).mean())
+        e1 = float(np.abs(fixed[294:306, 294:306] - pic[294:306, 294:306]).mean())
+        assert e1 < 0.5 * e0 and float(fixed[296:304, 296:304].mean()) > 0.15, (e0, e1)
+        dv.undo_spot()
+        assert dv.params["spots"] == []
+        dv.undo_spot()                                  # nothing left to undo: harmless
+        dv.add_spot(300, 300)
+        # crop: enter, set a box, leave
+        dv.toggle_crop(True)
+        assert dv.crop_mode and dv.canvas.tool is dv.crop_tool
+        dv.aspect_box.setCurrentText("Free")
+        dv._aspect_changed()
+        dv.set_crop([0.1, 0.1, 0.9, 0.6], final=True)
+        dv.toggle_crop(False)
+        assert wait(lambda: dv.src.shape[:2] == (450, 480)), dv.src.shape
+        # a spot clicked on the cropped preview lands on the right place of the photo
+        bx, by = dv._to_base(10, 10)
+        assert abs(bx - 70) < 1 and abs(by - 100) < 1, (bx, by)
+        sv = dv.spot_view()[0]
+        assert abs(sv[0] - 240) < 1 and abs(sv[1] - 210) < 1, sv
+        # straighten keeps the box inside the turned photo
+        dv.params["angle"] = 5.0
+        dv._angle_changed(False)
+        assert __import__("ir_retouch").crop_inside(600, 900, 5.0, dv.params["crop"])
+        dv.params["angle"] = 0.0
+        dv._angle_changed(False)
+        # detail + histogram
+        dv.params.update(sharpen=60, nr_lum=30, clarity=20)
+        dv.sync_controls()
+        dv.request(True)
+        assert wait(lambda: dv.hist.hist is not None), "no histogram"
+        # remembered with the photo; a look keeps spots, crop and detail
+        dv.flush_settings()
+        saved = DS.get(f)
+        assert saved and saved["params"]["spots"] and saved["params"]["crop"], "edit not remembered"
+        dv.apply_preset(C.BUILTIN_PRESETS[1]["name"])
+        assert dv.params["spots"] and dv.params["crop"] and dv.params["sharpen"] == 60
+        # layered save
+        job = dv._save_job()
+        out = d / "PORTRAIT_01_layers.ora"
+        dv._write(job, out, f)
+        z = zipfile.ZipFile(out)
+        xml = z.read("stack.xml").decode()
+        assert xml.count("<layer ") == 4, xml
+        top = cv2.imdecode(np.frombuffer(z.read("data/layer0.png"), np.uint8), cv2.IMREAD_UNCHANGED)
+        assert top.shape[:2] == (dv.src.shape[0], dv.src.shape[1]), top.shape
+        tif = d / "PORTRAIT_01_flat.tif"
+        dv._write(job, tif, f)
+        assert cv2.imread(str(tif), cv2.IMREAD_UNCHANGED).shape[:2] == top.shape[:2]
+        dv.toggle_spot_tool(False)
+        assert dv.canvas.tool is None
+    finally:
+        w.develop.flush_settings()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return "spot healed, crop 480x450, 4 layers"
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

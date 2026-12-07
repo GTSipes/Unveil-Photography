@@ -24,7 +24,9 @@ from . import darktable as DT
 from . import develop_store as DS
 from . import library as LB
 from . import video as V
-from .core import C, F, H
+from . import develop_tools as DTL
+from . import dustmap as DM
+from .core import C, F, H, R
 from .widgets import (Section, SliderRow, Bridge, PhotoCanvas, accent, button, hbox, hint,
                       np_to_qimage, scroll_panel)
 
@@ -35,8 +37,30 @@ SWAPS = [("Red <> Blue", C.SWAP_RB), ("Red <> Green", [[0, 100, 0], [100, 0, 0],
          ("R>G>B>R", [[0, 100, 0], [0, 0, 100], [100, 0, 0]]),
          ("R>B>G>R", [[0, 0, 100], [100, 0, 0], [0, 100, 0]]),
          ("No swap", [[100, 0, 0], [0, 100, 0], [0, 0, 100]])]
-SAVE_FORMATS = {"TIFF (16-bit)": ".tif", "JPEG": ".jpg", "PNG (16-bit)": ".png"}
-PER_PHOTO = ("wb", "temp", "tint", "exposure")          # kept when a look is applied
+SAVE_FORMATS = {"TIFF (16-bit)": ".tif", "JPEG": ".jpg", "PNG (16-bit)": ".png",
+                "Layers for GIMP / Krita (.ora)": ".ora"}
+RETOUCH = ("spots", "spots_ref", "angle", "crop", "aspect")     # this photo's spots and crop
+PER_PHOTO = ("wb", "temp", "tint", "exposure") + RETOUCH          # kept when a look is applied
+DETAIL = ("nr_lum", "nr_color", "sharpen", "sharpen_radius", "sharpen_mask", "clarity", "texture", "dehaze",
+          "auto_dust")
+KEEP_ON_LOOK = PER_PHOTO + DETAIL                                  # a look changes colour, not these
+ASPECTS = {"Original": "orig", "Free": None, "1:1": 1.0, "3:2": 1.5, "2:3": 2 / 3, "4:3": 4 / 3, "3:4": 0.75,
+           "5:4": 1.25, "4:5": 0.8, "16:9": 16 / 9, "9:16": 9 / 16, "2:1": 2.0}
+SPOT_KINDS = {"Heal": "heal", "Clone": "clone", "Dust shadow": "dust"}
+ANALYSIS_SIZE = 900
+
+
+def analysis_of(img):
+    """The small copy automatic steps (Auto Levels, dehaze...) measure on."""
+    h, w = img.shape[:2]
+    s = min(1.0, ANALYSIS_SIZE / max(w, h))
+    return C.to_float(cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA))
+
+
+def _tip(row, text):
+    for wdg in row.widgets():
+        wdg.setToolTip(text)
+    return row
 RAW_ENGINES = {"Unveil (fast)": "unveil", "Darktable": "darktable"}
 DT_BASE_EV = 1.0          # Darktable's plain render is ~1 stop darker than Unveil's (measured on D90 NEFs)
 
@@ -65,6 +89,25 @@ def _set(params, key, x):
         v[last] = x
 
 
+def spots_in_result(p, W, H_, dust=()):
+    """Where spots were removed, on the saved (straightened, cropped) photo: [(x, y, r)]."""
+    ref = p.get("spots_ref") or (W, H_)
+    same = R.place(0, 0, ref, W, H_) is not None
+    pts = []
+    for sp in (p.get("spots") or []) if same else []:
+        q = R.place(sp.get("x", 0), sp.get("y", 0), ref, W, H_)
+        if q is not None:
+            pts.append((q[0], q[1], float(sp.get("r", 10)) * q[2]))
+    pts += [(d[0], d[1], d[2]) for d in dust or []]
+    if not pts:
+        return []
+    if same and not R.is_identity(W, H_, p.get("angle", 0), p.get("crop")):
+        M, ow, oh = R.geometry(W, H_, float(p.get("angle", 0) or 0), p.get("crop"))
+        xy = R.map_points(M, [(x, y) for x, y, _ in pts])
+        pts = [(float(a), float(b), r) for (a, b), (_, _, r) in zip(xy, pts) if -r <= a <= ow + r and -r <= b <= oh + r]
+    return pts
+
+
 class DevelopTab(QtWidgets.QWidget):
     status = QtCore.Signal(str)
 
@@ -74,7 +117,17 @@ class DevelopTab(QtWidgets.QWidget):
         self.params = C.default_params()
         self.action_steps, self.action_label = [], ""
         self.atn_actions, self.atn_path = [], ""
-        self.src = None
+        self.src = None                  # the photo as the preview and colouring see it (spots fixed, cropped)
+        self.base = None                 # the developed photo before spots and crop
+        self.dust_spots = []             # the dust map's spots on this photo (base pixels)
+        self.geom = None                 # (matrix, w, h) base -> src when straightened/cropped
+        self.crop_mode = False           # showing the whole turned photo with the crop box
+        self._crop_edit = None
+        self.selected_spot = None
+        self._spot_history = []
+        self.prep_token = 0
+        self._hist_key = None
+        self._dust_stop = None           # set while a dust map is being made
         self.src_info = {}
         self.analysis = None
         self.levels = {}
@@ -109,6 +162,12 @@ class DevelopTab(QtWidgets.QWidget):
         self.autosave_timer.setSingleShot(True)
         self.autosave_timer.setInterval(1500)
         self.autosave_timer.timeout.connect(self._autosave)
+        self.prep_timer = QtCore.QTimer(self)
+        self.prep_timer.setSingleShot(True)
+        self.prep_timer.setInterval(250)
+        self.prep_timer.timeout.connect(self._reprep)
+        self.spot_tool = DTL.SpotTool(self)
+        self.crop_tool = DTL.CropTool(self)
         self._build()
         threading.Thread(target=self._render_loop, daemon=True, name="develop-render").start()
         QtCore.QTimer.singleShot(0, self.restore_state)
@@ -136,6 +195,10 @@ class DevelopTab(QtWidgets.QWidget):
         self.orig_chk.setToolTip("Hold to compare: the photo before any colouring (also: hold the \\ key)")
         self.orig_chk.toggled.connect(lambda _: self.request(True))
         bar.addWidget(self.orig_chk)
+        self.split_chk = QtWidgets.QCheckBox("Before/after")
+        self.split_chk.setToolTip("Split view: left half before the look, right half with it")
+        self.split_chk.toggled.connect(lambda _: self.request(True))
+        bar.addWidget(self.split_chk)
         self.clip_chk = QtWidgets.QCheckBox("Clipping")
         self.clip_chk.setToolTip("Show where the photo's channels are clipped (before colouring): clipped "
                                  "channels in their own colour, all three white, pure black dark blue")
@@ -200,6 +263,9 @@ class DevelopTab(QtWidgets.QWidget):
 
     def _build_controls(self):
         self.sections = []
+        self.hist = DTL.Histogram()
+        self.hist.toggled.connect(lambda _: self.request(True))
+        self.panel.addWidget(self.hist)
         self.panel.addWidget(hbox(hint("Sections:", wrap=False), button("Open all", lambda: self._all(True)),
                                   button("Close all", lambda: self._all(False)), None))
 
@@ -272,6 +338,74 @@ class DevelopTab(QtWidgets.QWidget):
         self._slider(s, "Tint", "tint", -100, 100)
         self._slider(s, "Exposure", "exposure", -3, 3, "{:+.2f} EV", 0.0)
         s.row(hint("For colour infrared, pick foliage or a grey card before swapping channels."))
+
+        # --- spots and dust
+        s = self._section("Spots and dust", open_=False)
+        self.sec_spots = s
+        self.spot_btn = button("Remove spots (click on the photo)", self.toggle_spot_tool)
+        self.spot_btn.setCheckable(True)
+        self.spot_btn.setToolTip("Click a spot to remove it. Drag a circle to move it; drag its dashed source "
+                                 "circle to copy from somewhere else. Right-click or Delete removes one, "
+                                 "[ and ] change the size, Ctrl+Z undoes. Shift+drag pans.")
+        s.row(self.spot_btn)
+        self.kind_box = QtWidgets.QComboBox()
+        self.kind_box.addItems(list(SPOT_KINDS))
+        self.kind_box.setToolTip("Heal: copies texture from nearby and matches it to the surroundings "
+                                 "(most spots). Clone: copies exactly. Dust shadow: only lifts the "
+                                 "darkening, keeping the detail underneath (sensor dust in sky or water).")
+        self.kind_box.activated.connect(self._spot_kind_changed)
+        s.row(self.kind_box, None, label="Type")
+        self.size_row = _tip(SliderRow(s, "Size", 2, 300, core.load_state().get("spot_size", 20), "{:.0f} px", 20.0),
+                             "Radius of new spots, in pixels of the full-size photo ([ and ] while removing)")
+        self.size_row.moved.connect(lambda v: self.canvas.update())
+        self.size_row.done.connect(self._size_done)
+        s.row(button("Undo last", self.undo_spot, "Remove the last spot (Ctrl+Z)"),
+              button("Clear spots", self.clear_spots, "Remove all of this photo's spots"), None)
+        self.spots_lbl = hint("")
+        s.row(self.spots_lbl)
+        self.vis_chk = QtWidgets.QCheckBox("Find spots (show dust and specks)")
+        self.vis_chk.setToolTip("Shows the photo as strong black-and-white local contrast, so faint dust "
+                                "and specks stand out - like Lightroom's Visualize Spots")
+        self.vis_chk.toggled.connect(lambda _: self.request(True))
+        s.row(self.vis_chk)
+        self.dust_chk = QtWidgets.QCheckBox("Remove sensor dust automatically (dust map)")
+        self.dust_chk.setToolTip("Lift the shadows of the dust spots the dust map lists for this camera, "
+                                 "in this photo and (Batch Develop) every photo you develop with these settings")
+        self.dust_chk.toggled.connect(self._auto_dust_toggled)
+        s.row(self.dust_chk)
+        self.dustshow_chk = QtWidgets.QCheckBox("Show the dust map's spots")
+        self.dustshow_chk.setToolTip("Yellow dotted circles where the dust map expects dust")
+        self.dustshow_chk.toggled.connect(lambda on: self._show_dust_toggled(on))
+        s.row(self.dustshow_chk)
+        self.dustmap_lbl = hint("")
+        s.row(self.dustmap_lbl)
+        s.row(button("Make dust map...", self.make_dust_map,
+                     "Pick photos from this camera with plain sky or a white wall, shot at f/11 or smaller "
+                     "(more and more different photos = better). Unveil finds the dust that is in the same "
+                     "place in all of them."),
+              button("Delete map", self.delete_dust_map, "Forget the dust map for this camera and size"), None)
+
+        # --- crop and straighten
+        s = self._section("Crop and straighten", open_=False)
+        self.sec_crop = s
+        self.crop_btn = button("Crop (drag the box on the photo)", self.toggle_crop)
+        self.crop_btn.setCheckable(True)
+        self.crop_btn.setToolTip("Shows the whole photo with a crop box: drag its corners or edges, or drag "
+                                 "inside it to move it. Click again (or Done) to see the result.")
+        s.row(self.crop_btn)
+        self.aspect_box = QtWidgets.QComboBox()
+        self.aspect_box.addItems(list(ASPECTS))
+        self.aspect_box.setToolTip("Shape of the crop. Original: the photo's own shape. Free: any shape.")
+        self.aspect_box.activated.connect(self._aspect_changed)
+        s.row(self.aspect_box, None, label="Shape")
+        _tip(self._slider(s, "Straighten", "angle", -45, 45, "{:+.2f}°", 0.0, step=0.05),
+             "Turn the photo (+ = clockwise). The crop shrinks so no empty corners show.")
+        s.row(button("Auto straighten", self.auto_straighten, "Level the horizon or make buildings upright, "
+                                                              "from the photo's long straight lines"),
+              button("Reset crop", self.reset_crop, "No crop, no turning"),
+              button("Done", lambda: self.toggle_crop(False)), None)
+        self.crop_lbl = hint("")
+        s.row(self.crop_lbl)
 
         # --- channel mixer
         s = self._section("Channel swap / mixer")
@@ -348,6 +482,27 @@ class DevelopTab(QtWidgets.QWidget):
         self._slider(s, "IR film glow", "glow", 0, 100, "{:.0f}%", 0.0)
         self._slider(s, "Glow size", "glow_radius", 0.1, 3.0, "{:.1f}%", 0.6, step=0.1)
 
+        # --- detail
+        s = self._section("Detail", open_=False)
+        _tip(self._slider(s, "Noise: brightness", "nr_lum", 0, 100, "{:.0f}", 0.0),
+             "Smooths grain in brightness, keeping edges. Judge it at 100% zoom.")
+        _tip(self._slider(s, "Noise: colour", "nr_color", 0, 100, "{:.0f}", 0.0),
+             "Removes coloured speckles (common at high ISO)")
+        _tip(self._slider(s, "Sharpen", "sharpen", 0, 150, "{:.0f}", 0.0),
+             "Crisper fine detail (brightness only, so no colour fringes). Judge it at 100% zoom.")
+        _tip(self._slider(s, "  radius", "sharpen_radius", 0.5, 3.0, "{:.1f} px", 1.0, step=0.1),
+             "Size of the detail sharpened, in pixels of the full-size photo")
+        _tip(self._slider(s, "  edges only", "sharpen_mask", 0, 100, "{:.0f}", 0.0),
+             "Keep sharpening to edges, leaving smooth sky and skin alone")
+        _tip(self._slider(s, "Clarity", "clarity", -100, 100),
+             "Mid-size local contrast - foliage and clouds pop (negative: dreamy softness)")
+        _tip(self._slider(s, "Texture", "texture", -100, 100),
+             "Fine detail only, e.g. bark and leaves (negative: smoother)")
+        _tip(self._slider(s, "Dehaze", "dehaze", -100, 100),
+             "Removes haze and adds depth (negative adds haze)")
+        s.row(hint("Noise and sharpening show their full effect at 100% zoom (key 1); zoomed out you see "
+                   "what's left at that size."))
+
         # --- more (Darktable raw development - coming)
         s = self._section("More (raw development)", open_=False)
         s.row(hint("With 'Develop RAW with: Darktable' (White balance section), Darktable develops a "
@@ -366,7 +521,16 @@ class DevelopTab(QtWidgets.QWidget):
         self.gimp_btn = button("Send to GIMP", self.send_to_gimp,
                                "Save a 16-bit TIFF with this look in <output>/GIMP and open it in GIMP")
         s.row(self.save_btn, self.gimp_btn, None)
-        s.row(hint("Saves the full-resolution photo with this look. The original is never changed."))
+        self.layers_chk = QtWidgets.QCheckBox("Send to GIMP with layers")
+        self.layers_chk.setChecked(bool(core.load_state().get("gimp_layers", False)))
+        self.layers_chk.toggled.connect(lambda on: core.save_state({"gimp_layers": bool(on)}))
+        self.layers_chk.setToolTip("Send a layered file (.ora) instead of a flat TIFF: the finished photo, "
+                                   "the photo before the look, without spot removal, and the removed spots "
+                                   "as a selection layer - for more work in GIMP or Krita")
+        s.row(self.layers_chk)
+        s.row(hint("Saves the full-resolution photo with this look, spots and crop. The original is never "
+                   "changed. TIFF and PNG keep 16 bits for GIMP, Photoshop, Krita, Affinity and others; "
+                   ".ora keeps layers (GIMP, Krita)."))
         self.panel.addWidget(hint("Double-click a slider's number to reset it. Preview: drag to pan, wheel or "
                                   "two fingers to scroll, Ctrl+wheel to zoom, double-click for 100% / fit, "
                                   "F = fit, 1 = 100%."))
@@ -380,6 +544,9 @@ class DevelopTab(QtWidgets.QWidget):
     # ================================================================ params
     def _slider_moved(self, key, v, quick):
         _set(self.params, key, float(v))
+        if key == "angle":
+            self._angle_changed(quick)
+            return
         if key == "exposure" and not quick and self._dt_active():
             self.dt_timer.start()
         if key.startswith("mixer."):
@@ -429,7 +596,12 @@ class DevelopTab(QtWidgets.QWidget):
                 row.set_value(float(_get(self.params, key)))
             except Exception:
                 pass
-        for chk, k in ((self.mono_chk, "mono"), (self.auto_chk, "auto_levels"), (self.autocolor_chk, "auto_color")):
+        a = self.params.get("aspect") or "Original"
+        self.aspect_box.setCurrentText(a if a in ASPECTS else "Original")
+        self._update_spot_label()
+        self._update_crop_label()
+        for chk, k in ((self.mono_chk, "mono"), (self.auto_chk, "auto_levels"), (self.autocolor_chk, "auto_color"),
+                       (self.dust_chk, "auto_dust")):
             chk.blockSignals(True)
             chk.setChecked(bool(self.params.get(k)))
             chk.blockSignals(False)
@@ -499,7 +671,7 @@ class DevelopTab(QtWidgets.QWidget):
         if look is None:
             return
         core.alog(f"Develop: look '{name}'")
-        keep = {k: copy.deepcopy(self.params[k]) for k in PER_PHOTO}
+        keep = {k: copy.deepcopy(self.params[k]) for k in KEEP_ON_LOOK}
         steps = copy.deepcopy(look.get("steps") or [])
         steps = [dict(s, supported=s.get("supported", True), enabled=s.get("enabled", True)) for s in steps]
         self.params, steps, _lifted = C.lift_to_params(steps, look.get("params"))
@@ -539,7 +711,8 @@ class DevelopTab(QtWidgets.QWidget):
         if path.exists() and QtWidgets.QMessageBox.question(self, "Save look", f"Replace the look '{name}'?") \
                 != QtWidgets.QMessageBox.Yes:
             return
-        C.save_look(path, name, self.params, self.action_steps, about=f"Saved {time.strftime('%Y-%m-%d')}")
+        look = {k: v for k, v in self.params.items() if k not in RETOUCH}      # a look has no spots or crop
+        C.save_look(path, name, look, self.action_steps, about=f"Saved {time.strftime('%Y-%m-%d')}")
         self._fill_presets(select=f"My look: {name}")
         self.status.emit(f"Saved the look '{name}'.")
 
@@ -560,7 +733,9 @@ class DevelopTab(QtWidgets.QWidget):
     def reset_all(self):
         """Sliders back to neutral. A loaded action set stays; its steps are switched off."""
         core.alog("Develop: reset all")
+        keep = {k: copy.deepcopy(self.params[k]) for k in RETOUCH + ("auto_dust",)}
         self.params = C.default_params()
+        self.params.update(keep)                  # spots and crop have their own Clear / Reset buttons
         for st in self.action_steps:
             if st.get("supported", True):
                 st["enabled"] = False
@@ -705,6 +880,9 @@ class DevelopTab(QtWidgets.QWidget):
         self.sync_controls()
         self._show_steps()
         self._show_changed_range()
+        self.selected_spot = None
+        if self.base is not None and not self.loading:
+            self._reprep()                      # pasted spots / crop
 
     def _autosave(self):
         if self._suspend_autosave or not self._settings_path or self.provisional or self.src is None:
@@ -733,6 +911,8 @@ class DevelopTab(QtWidgets.QWidget):
             out.append((f"Developing {getattr(self, '_loading_name', 'a photo')} (Develop tab)", True))
         if self._saving:
             out.append((f"Saving {Path(self._saving).name} (Develop tab)", True))
+        if self._dust_stop is not None:
+            out.append(("Making a dust map (Develop tab)", True))
         self.flush_settings()
         if self._remember_error:
             name, err = self._remember_error
@@ -923,6 +1103,9 @@ class DevelopTab(QtWidgets.QWidget):
         hl = DT.HIGHLIGHT_MODES.get(self.hl_box.currentText(), 5)
         self._keep_view = keep_view
         self._restored = restored
+        if self.crop_mode:
+            self._leave_crop_mode(reprep=False)
+        prep_params = copy.deepcopy(self.params)
         if not keep_view:
             self.canvas.set_message(f"Loading {path.name}...")
         self.load_token += 1
@@ -950,11 +1133,14 @@ class DevelopTab(QtWidgets.QWidget):
                                 raw_wb=raw_wb if raw_wb != "as-shot" else None)
                 else:
                     img, info = C.load_photo(path, mp, raw_wb=raw_wb)
-                h, w = img.shape[:2]
-                s = min(1.0, 900 / max(w, h))
-                an = C.to_float(cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))),
-                                           interpolation=cv2.INTER_AREA))
-                self.bridge.message.emit("loaded", (token, img, info, an, time.time() - t0))
+                try:
+                    dust = DM.spots_for(img, path)
+                except Exception as e:
+                    core.alog(f"Develop: dust map not used for {path}: {e}", "warning")
+                    dust = []
+                work = C.prepare(img, prep_params, dust if prep_params.get("auto_dust") else [])
+                info["_base"], info["_dust"] = img, dust
+                self.bridge.message.emit("loaded", (token, work, info, analysis_of(work), time.time() - t0))
             except Exception as e:
                 core.alog(f"Develop: could not load {path}: {e}", "warning", exc=True)
                 self.bridge.message.emit("load_error", (path, e))
@@ -987,6 +1173,7 @@ class DevelopTab(QtWidgets.QWidget):
             return                                   # the real photo is already here
         self.provisional = True
         self.src, self.analysis = img, an
+        self.base, self.geom, self.dust_spots = None, None, []     # no spot editing on the camera preview
         self.src_ver += 1
         self.levels = {}
         with self.ctx_lock:
@@ -1006,7 +1193,18 @@ class DevelopTab(QtWidgets.QWidget):
             b.setEnabled(True)
         old_size = self.canvas.size_img
         self.loading = False
+        self.base = info.pop("_base", None)
+        self.dust_spots = info.pop("_dust", None) or []
+        if self.base is None:                       # a video frame
+            self.base = img
+        self.prep_token += 1                        # anything prepared for the last photo is stale
+        self.selected_spot = None
+        self._spot_history = []
         self.src, self.src_info, self.analysis = img, info, an
+        self._set_geom()
+        self._update_spot_label()
+        self._update_dust_label()
+        self._update_crop_label()
         self.dt_ev = float(info.get("dt_ev", 0.0)) if info.get("darktable") else 0.0
         if str(info.get("path")) != str(self._settings_path):        # a different photo: start remembering it
             self._settings_path = str(info.get("path"))
@@ -1022,6 +1220,9 @@ class DevelopTab(QtWidgets.QWidget):
         h, w = img.shape[:2]
         bits = 16 if img.dtype == np.uint16 else 8
         rep = f", {info['repaired']} hot pixels fixed" if info.get("repaired") else ""
+        if self.geom is not None:
+            bh, bw = self.base.shape[:2]
+            rep += f", cropped from {bw} x {bh}"
         if info.get("rotated_from"):
             rep += ", turned upright"
         if info.get("darktable"):
@@ -1038,6 +1239,7 @@ class DevelopTab(QtWidgets.QWidget):
             self.vid_slider.blockSignals(False)
             self._vid_label(info["frame"])
         else:
+            self._info_base = (info['name'], bits, rep.replace(f", cropped from {self.base.shape[1]} x {self.base.shape[0]}", ""))
             self._set_info(f"{info['name']}  -  {w} x {h}, {bits}-bit{rep}")
         self._video_mode(info.get("kind") == "video")
         wbtxt = f" with RAW white balance '{self.rawwb_box.currentText()}'" if info.get("raw_wb") else ""
@@ -1089,16 +1291,12 @@ class DevelopTab(QtWidgets.QWidget):
             return
         self.save_btn.setEnabled(False)
         self._saving = f
-        steps = C.build_steps(self._eff_params(self.params), self.action_steps)
-        ctx = self._ctx(steps)
-        srcimg = self.src
+        job = self._save_job()
 
         def work():
             t0 = time.time()
             try:
-                outimg = C.render_full(srcimg, steps, ctx,
-                                       progress=lambda x: self.bridge.message.emit("save_progress", x))
-                C.save_result(f, outimg, src)
+                self._write(job, f, src, progress=lambda x: self.bridge.message.emit("save_progress", x))
                 self.bridge.message.emit("saved", (f, time.time() - t0))
             except Exception as e:
                 core.alog(f"Develop: save failed: {e}", "error", exc=True)
@@ -1123,6 +1321,13 @@ class DevelopTab(QtWidgets.QWidget):
     # ================================================================ videos
     def _video_mode(self, on):
         self.vid_row.setVisible(on)
+        for sec in (self.sec_spots, self.sec_crop):
+            sec.setEnabled(not on)
+            sec.setToolTip("Spots and crop are for photos (Detail and the look work on videos)" if on else "")
+        if on:
+            self.toggle_spot_tool(False)
+            if self.crop_mode:
+                self._leave_crop_mode(reprep=False)
         self.fmt_box.setEnabled(not on)
         self.fmt_box.setToolTip("Videos are saved as MP4 (H.264)" if on else "")
         if self._video_stop is None:
@@ -1160,7 +1365,7 @@ class DevelopTab(QtWidgets.QWidget):
     def _show_video_frame(self, token, pos, img):
         if token != self.seek_token or not self.is_video() or img.shape != self.src.shape:
             return
-        self.src = img
+        self.src = self.base = img
         self.src_info["frame"] = pos
         self.src_ver += 1
         self.levels = {}
@@ -1237,25 +1442,610 @@ class DevelopTab(QtWidgets.QWidget):
         out = core.load_settings().get("output")
         out_dir = Path(out) / "GIMP" if out else src.parent / "GIMP"
         out_dir.mkdir(parents=True, exist_ok=True)
-        f = out_dir / f"{stem}_{look}.tif"
+        ext = ".ora" if self.layers_chk.isChecked() else ".tif"
+        f = out_dir / f"{stem}_{look}{ext}"
         if f.resolve() == src.resolve():
-            f = out_dir / f"{stem}_{look}_2.tif"
-        steps = C.build_steps(self._eff_params(self.params), self.action_steps)
-        ctx = self._ctx(steps)
-        srcimg = self.src
+            f = out_dir / f"{stem}_{look}_2{ext}"
+        job = self._save_job()
         self.gimp_btn.setEnabled(False)
         self._saving = str(f)
 
         def work():
             try:
-                outimg = C.render_full(srcimg, steps, ctx)
-                C.save_result(f, outimg, src)
+                self._write(job, f, src)
                 self.bridge.message.emit("to_gimp", str(f))
             except Exception as e:
                 core.alog(f"Develop: send to GIMP failed: {e}", "error", exc=True)
                 self.bridge.message.emit("save_error", e)
         self.status.emit("Saving a 16-bit TIFF for GIMP...")
         threading.Thread(target=work, daemon=True).start()
+
+    # ================================================================ saving
+    def _save_job(self):
+        """Everything a background save needs, copied now (the controls may change meanwhile)."""
+        params = self._eff_params(copy.deepcopy(self.params))
+        return {"base": self.base, "params": params,
+                "steps": C.build_steps(params, copy.deepcopy(self.action_steps)),
+                "dust": list(self.dust_spots) if params.get("auto_dust") else [],
+                "look": self.preset_box.currentText().replace("My look: ", "") or self.action_label or "look"}
+
+    @staticmethod
+    def _write(job, f, src, progress=None):
+        """Spots, dust, crop, then the look at full size; saved as f (.ora: layers)."""
+        f = Path(f)
+        work = C.prepare(job["base"], job["params"], job["dust"])
+        steps = job["steps"]
+        ctx = C.measure(steps, analysis_of(work), work.shape[1])
+        out = C.render_full(work, steps, ctx, progress=progress)
+        if f.suffix.lower() != ".ora":
+            C.save_result(f, out, src)
+            return
+        p = job["params"]
+        layers = [(f"Unveil - {job['look']}", out, True),
+                  ("Before the look (spots removed, cropped)", C.to_float(work), False)]
+        spots = spots_in_result(p, job["base"].shape[1], job["base"].shape[0], job["dust"])
+        if spots:
+            plain = C.prepare(job["base"], dict(p, spots=[]), [])
+            layers.append(("Without spot and dust removal", C.render_full(plain, steps, ctx), False))
+            layers.append(("Removed spots (Layer > Transparency > Alpha to Selection)",
+                           R.spot_mask(out.shape[1], out.shape[0], spots), False))
+        R.save_ora(f, layers, merged=out)
+
+    # ================================================================ spots
+    def _base_wh(self):
+        h, w = self.base.shape[:2]
+        return w, h
+
+    def _to_base(self, ix, iy):
+        if self.geom is None:
+            return float(ix), float(iy)
+        p = R.map_points(self.geom[0], [(ix, iy)], inverse=True)[0]
+        return float(p[0]), float(p[1])
+
+    def _from_base(self, pts):
+        if self.geom is None or not len(pts):
+            return [(float(x), float(y)) for x, y in pts]
+        return [(float(x), float(y)) for x, y in R.map_points(self.geom[0], pts)]
+
+    def _set_geom(self):
+        """The base -> preview transform for the photo now on screen."""
+        self.geom = None
+        if self.base is None or self.is_video():
+            return
+        W, H_ = self._base_wh()
+        p = self.params
+        if R.place(0, 0, p.get("spots_ref") or (W, H_), W, H_) is None:
+            return
+        crop = [0, 0, 1, 1] if self.crop_mode else p.get("crop")
+        ang = float(p.get("angle", 0) or 0)
+        if not R.is_identity(W, H_, ang, crop):
+            self.geom = R.geometry(W, H_, ang, crop)
+
+    def spot_view(self):
+        """[(x, y, r, source x, source y, kind)] on the preview, one per spot (same order)."""
+        if self.base is None:
+            return []
+        W, H_ = self._base_wh()
+        ref = self.params.get("spots_ref") or (W, H_)
+        out = []
+        for sp in self.params.get("spots") or []:
+            q = R.place(sp.get("x", 0), sp.get("y", 0), ref, W, H_)
+            if q is None:
+                out.append((-1e9, -1e9, 0, None, None, "heal"))
+                continue
+            kind = sp.get("kind", "heal")
+            pts = [(q[0], q[1])]
+            if kind != "dust" and "sx" in sp:
+                qs = R.place(sp["sx"], sp["sy"], ref, W, H_)
+                pts.append((qs[0], qs[1]))
+            mp = self._from_base(pts)
+            sx, sy = mp[1] if len(mp) > 1 else (None, None)
+            out.append((mp[0][0], mp[0][1], float(sp.get("r", 10)) * q[2], sx, sy, kind))
+        return out
+
+    def dust_view(self):
+        if not self.dust_spots:
+            return []
+        pts = self._from_base([(d[0], d[1]) for d in self.dust_spots])
+        return [(x, y, d[2]) for (x, y), d in zip(pts, self.dust_spots)]
+
+    def show_dust_spots(self):
+        return self.dustshow_chk.isChecked()
+
+    def spot_radius_px(self):
+        return float(self.size_row.value())
+
+    def _ref_scale(self):
+        """(ref size, pixels of this photo per stored pixel); starts this photo's spot list if needed."""
+        W, H_ = self._base_wh()
+        p = self.params
+        ref = p.get("spots_ref")
+        q = R.place(0, 0, ref, W, H_) if ref else None
+        if q is None:
+            if p.get("spots"):
+                core.alog("Develop: spots made on a photo of another shape were dropped")
+            p["spots"], p["spots_ref"] = [], [W, H_]
+            return p["spots_ref"], 1.0
+        return ref, q[2]
+
+    def add_spot(self, ix, iy):
+        if self.base is None:
+            return
+        bx, by = self._to_base(ix, iy)
+        W, H_ = self._base_wh()
+        if not (0 <= bx < W and 0 <= by < H_):
+            return
+        _, k = self._ref_scale()
+        r = self.spot_radius_px()
+        kind = SPOT_KINDS.get(self.kind_box.currentText(), "heal")
+        sp = {"x": round((bx - W / 2) / k, 2), "y": round((by - H_ / 2) / k, 2), "r": round(r / k, 2), "kind": kind}
+        if kind != "dust":
+            self._find_source(sp, bx, by, r, k)
+        self.params.setdefault("spots", []).append(sp)
+        self.selected_spot = len(self.params["spots"]) - 1
+        self._spot_history.append(("add", None))
+        core.alog(f"Develop: {kind} spot at {bx:.0f},{by:.0f} r {r:.0f}")
+        self._spots_changed()
+
+    def _find_source(self, sp, bx, by, r, k):
+        W, H_ = self._base_wh()
+        avoid = [(v[0], v[1], v[2]) for v in self._spots_base() if v is not None]
+        sx, sy = R.find_source(self.base, bx, by, r, avoid)
+        sp["sx"], sp["sy"] = round((sx - W / 2) / k, 2), round((sy - H_ / 2) / k, 2)
+
+    def _spots_base(self):
+        W, H_ = self._base_wh()
+        ref = self.params.get("spots_ref") or (W, H_)
+        out = []
+        for sp in self.params.get("spots") or []:
+            q = R.place(sp.get("x", 0), sp.get("y", 0), ref, W, H_)
+            out.append(None if q is None else (q[0], q[1], float(sp.get("r", 10)) * q[2]))
+        return out
+
+    def select_spot(self, i):
+        self.selected_spot = i
+        sp = (self.params.get("spots") or [])[i]
+        inv = {v: k for k, v in SPOT_KINDS.items()}
+        self.kind_box.setCurrentText(inv.get(sp.get("kind", "heal"), "Heal"))
+        _, k = self._ref_scale()
+        self.size_row.set_value(float(sp.get("r", 10)) * k)
+        self.canvas.update()
+
+    def move_spot(self, i, which, x, y):
+        spots = self.params.get("spots") or []
+        if not (0 <= i < len(spots)):
+            return
+        bx, by = self._to_base(x, y)
+        W, H_ = self._base_wh()
+        _, k = self._ref_scale()
+        keys = ("x", "y") if which == "spot" else ("sx", "sy")
+        self._spot_history.append(("edit", (i, copy.deepcopy(spots[i]))))
+        spots[i][keys[0]] = round((bx - W / 2) / k, 2)
+        spots[i][keys[1]] = round((by - H_ / 2) / k, 2)
+        self._spots_changed()
+
+    def delete_spot(self, i, *_):
+        spots = self.params.get("spots") or []
+        if 0 <= i < len(spots):
+            self._spot_history.append(("delete", (i, spots.pop(i))))
+            self.selected_spot = None
+            self._spots_changed()
+
+    def undo_spot(self, *_):
+        spots = self.params.setdefault("spots", [])
+        if not self._spot_history:
+            if spots:
+                spots.pop()
+                self.selected_spot = None
+                self._spots_changed()
+            return
+        what, data = self._spot_history.pop()
+        if what == "add" and spots:
+            spots.pop()
+        elif what == "delete":
+            spots.insert(min(data[0], len(spots)), data[1])
+        elif what == "edit" and data[0] < len(spots):
+            spots[data[0]] = data[1]
+        elif what == "clear":
+            spots[:] = data
+        self.selected_spot = None
+        self._spots_changed()
+
+    def clear_spots(self, *_):
+        spots = self.params.get("spots") or []
+        if not spots:
+            return
+        self._spot_history.append(("clear", copy.deepcopy(spots)))
+        self.params["spots"] = []
+        self.selected_spot = None
+        self._spots_changed()
+        self.status.emit("Spots cleared (Undo last brings them back).")
+
+    def change_spot_size(self, f):
+        spots = self.params.get("spots") or []
+        if self.selected_spot is not None and self.selected_spot < len(spots):
+            sp = spots[self.selected_spot]
+            self._spot_history.append(("edit", (self.selected_spot, copy.deepcopy(sp))))
+            sp["r"] = round(max(1.0, float(sp.get("r", 10)) * f), 2)
+            _, k = self._ref_scale()
+            self.size_row.set_value(sp["r"] * k)
+            self._spots_changed()
+        else:
+            self.size_row.set_value(min(300.0, max(2.0, self.spot_radius_px() * f)))
+            core.save_state({"spot_size": self.spot_radius_px()})
+
+    def _size_done(self, v):
+        core.save_state({"spot_size": float(v)})
+        spots = self.params.get("spots") or []
+        if self.selected_spot is not None and self.selected_spot < len(spots) and self.base is not None:
+            _, k = self._ref_scale()
+            sp = spots[self.selected_spot]
+            self._spot_history.append(("edit", (self.selected_spot, copy.deepcopy(sp))))
+            sp["r"] = round(float(v) / k, 2)
+            self._spots_changed()
+        self.canvas.update()
+
+    def _spot_kind_changed(self, *_):
+        spots = self.params.get("spots") or []
+        if self.selected_spot is None or self.selected_spot >= len(spots) or self.base is None:
+            return
+        sp = spots[self.selected_spot]
+        kind = SPOT_KINDS.get(self.kind_box.currentText(), "heal")
+        if kind == sp.get("kind"):
+            return
+        self._spot_history.append(("edit", (self.selected_spot, copy.deepcopy(sp))))
+        sp["kind"] = kind
+        if kind != "dust" and "sx" not in sp:
+            ref, k = self._ref_scale()
+            W, H_ = self._base_wh()
+            self._find_source(sp, W / 2 + sp["x"] * k, H_ / 2 + sp["y"] * k, float(sp["r"]) * k, k)
+        self._spots_changed()
+
+    def _spots_changed(self):
+        self._update_spot_label()
+        self.canvas.update()
+        self._reprep()
+
+    def _update_spot_label(self):
+        spots = self.params.get("spots") or []
+        if not spots:
+            self.spots_lbl.setText("No spots removed. Click 'Remove spots', then click each spot on the photo.")
+            return
+        kinds = {}
+        for sp in spots:
+            kinds[sp.get("kind", "heal")] = kinds.get(sp.get("kind", "heal"), 0) + 1
+        inv = {v: k.lower() for k, v in SPOT_KINDS.items()}
+        self.spots_lbl.setText(f"{len(spots)} spot{'s' if len(spots) != 1 else ''} removed (" +
+                               ", ".join(f"{n} {inv.get(k, k)}" for k, n in kinds.items()) + ").")
+
+    def toggle_spot_tool(self, on=None):
+        on = self.spot_btn.isChecked() if on is None else bool(on)
+        if on and (self.base is None or self.is_video()):
+            on = False
+        self.spot_btn.blockSignals(True)
+        self.spot_btn.setChecked(on)
+        self.spot_btn.blockSignals(False)
+        if on:
+            if self.crop_mode:
+                self._leave_crop_mode()
+            self.canvas.set_tool(self.spot_tool)
+            self.canvas.setFocus()
+            self.status.emit("Click each spot to remove it. Shift+drag pans, [ ] size, right-click removes, "
+                             "Esc ends.")
+        elif self.canvas.tool is self.spot_tool:
+            self.canvas.set_tool(None)
+            self.selected_spot = None
+
+    # ================================================================ dust
+    def _auto_dust_toggled(self, on):
+        self.params["auto_dust"] = bool(on)
+        if on and not self.dust_spots and self.base is not None:
+            self.status.emit("There's no dust map for this camera and photo size yet - use Make dust map.")
+        self._update_dust_label()
+        self._reprep()
+
+    def _show_dust_toggled(self, on):
+        if on and self.canvas.tool is None and self.base is not None and not self.crop_mode:
+            self.toggle_spot_tool(True)
+        self.canvas.update()
+
+    def _update_dust_label(self):
+        if self.base is None or self.is_video():
+            self.dustmap_lbl.setText("")
+            return
+        path = self.src_info.get("path")
+        W, H_ = self._base_wh()
+        try:
+            m = DM.find_map(W, H_, DM.orientation(path), DM.camera_model(path)) if path else None
+        except Exception:
+            m = None
+        if m is None and not self.dust_spots:
+            self.dustmap_lbl.setText("No dust map for this camera and photo size yet.")
+        else:
+            on = " - removed" if self.params.get("auto_dust") else " - tick the box above to remove them"
+            self.dustmap_lbl.setText(f"Dust map: {DM.describe(m) if m else 'found'}. "
+                                     f"{len(self.dust_spots)} spots fall on this photo{on}.")
+
+    def make_dust_map(self, *_):
+        if getattr(self, "_dust_stop", None) is not None:
+            self._dust_stop.set()
+            return
+        start = str(Path(self.src_info["path"]).parent) if self.src_info.get("path") else ""
+        exts = " ".join(f"*{e}" for e in sorted(core.PHOTO_EXTS))
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Photos for the dust map (plain sky or wall, f/11 or smaller, same camera)", start,
+            f"Photos ({exts});;All files (*)")
+        if not files:
+            return
+        if len(files) < DM.MIN_PHOTOS:
+            QtWidgets.QMessageBox.information(self, "Dust map", f"Pick at least {DM.MIN_PHOTOS} photos "
+                                              "(10 or more different scenes works best).")
+            return
+        mp = core.load_settings().get("map")
+        mp = mp if mp and Path(mp).is_file() else None
+        self._dust_stop = threading.Event()
+        stop = self._dust_stop
+        core.alog(f"Develop: making a dust map from {len(files)} photos")
+
+        def work():
+            try:
+                res = DM.build(files, mp, progress=lambda i, n, name: self.bridge.message.emit(
+                    "dust_progress", (i, n, name)), stop=stop)
+                self.bridge.message.emit("dustmap", (res, None))
+            except Exception as e:
+                core.alog(f"Dust map failed: {e}", "error", exc=True)
+                self.bridge.message.emit("dustmap", ([], e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _dustmap_done(self, res, err):
+        self._dust_stop = None
+        if err:
+            self.status.emit(f"Making the dust map failed: {err}")
+            return
+        notes = [note for _, note in res] or ["No photos could be read."]
+        QtWidgets.QMessageBox.information(self, "Dust map", "\n".join(notes) +
+                                          "\n\nTick 'Remove sensor dust automatically' to use it.")
+        self.status.emit("Dust map ready.")
+        self._refresh_dust()
+
+    def _refresh_dust(self):
+        """Look the dust map up again for the photo on screen (after making or deleting one)."""
+        if self.base is None or self.is_video():
+            return
+        base, path = self.base, self.src_info.get("path")
+
+        def work():
+            try:
+                sp = DM.spots_for(base, path)
+            except Exception:
+                sp = []
+            self.bridge.message.emit("dust_spots", (path, sp))
+        threading.Thread(target=work, daemon=True).start()
+
+    def delete_dust_map(self, *_):
+        if self.base is None:
+            return
+        path = self.src_info.get("path")
+        W, H_ = self._base_wh()
+        m = DM.find_map(W, H_, DM.orientation(path), DM.camera_model(path)) if path else None
+        if m is None:
+            QtWidgets.QMessageBox.information(self, "Dust map", "There's no dust map for this photo's camera and size.")
+            return
+        if QtWidgets.QMessageBox.question(self, "Dust map", f"Delete the dust map {DM.describe(m)}?") \
+                != QtWidgets.QMessageBox.Yes:
+            return
+        DM.remove(m)
+        self.dust_spots = []
+        self._update_dust_label()
+        self._reprep()
+
+    # ================================================================ crop
+    def toggle_crop(self, on=None):
+        on = self.crop_btn.isChecked() if on is None else bool(on)
+        if on and (self.base is None or self.is_video()):
+            on = False
+        if not on:
+            self._leave_crop_mode()
+            return
+        self.crop_btn.blockSignals(True)
+        self.crop_btn.setChecked(True)
+        self.crop_btn.blockSignals(False)
+        self.toggle_spot_tool(False)
+        W, H_ = self._base_wh()
+        self._ref_scale()
+        p = self.params
+        ang = float(p.get("angle", 0) or 0)
+        ar = self.crop_aspect()
+        self._crop_edit = list(p["crop"]) if p.get("crop") else (
+            R.auto_crop(W, H_, ang, ar) if (abs(ang) > 1e-3 or (ar and abs(ar - W / H_) > 1e-3)) else [0, 0, 1, 1])
+        self.crop_mode = True
+        self.canvas.set_tool(self.crop_tool)
+        self.canvas.setFocus()
+        self.status.emit("Drag the box's corners or edges, or drag inside it. Done (or Esc) shows the result.")
+        self._reprep()
+
+    def _leave_crop_mode(self, reprep=True):
+        self.crop_btn.blockSignals(True)
+        self.crop_btn.setChecked(False)
+        self.crop_btn.blockSignals(False)
+        was = self.crop_mode
+        self.crop_mode = False
+        self._crop_edit = None
+        if self.canvas.tool is self.crop_tool:
+            self.canvas.set_tool(None)
+        if was and reprep:
+            self._reprep()
+
+    def crop_rect(self):
+        return self._crop_edit or [0, 0, 1, 1]
+
+    def crop_aspect(self):
+        a = ASPECTS.get(self.aspect_box.currentText(), "orig")
+        if a == "orig":
+            if self.base is None:
+                return None
+            W, H_ = self._base_wh()
+            return W / H_
+        return a
+
+    def set_crop(self, rect, final=False):
+        self._crop_edit = list(rect)
+        if final and self.base is not None:
+            W, H_ = self._base_wh()
+            ang = float(self.params.get("angle", 0) or 0)
+            rect = R.fit_crop(W, H_, ang, rect)
+            self._crop_edit = rect
+            full = [round(v, 5) for v in rect] == [0, 0, 1, 1] and abs(ang) < 1e-3
+            self.params["crop"] = None if full else [round(float(v), 6) for v in rect]
+            self._update_crop_label()
+            self.autosave_timer.start()
+        self.canvas.update()
+
+    def _aspect_changed(self, *_):
+        self.params["aspect"] = self.aspect_box.currentText()
+        if self.base is None:
+            return
+        ar = self.crop_aspect()
+        W, H_ = self._base_wh()
+        ang = float(self.params.get("angle", 0) or 0)
+        self._ref_scale()
+        if ar is not None:
+            if abs(ar - W / H_) < 1e-3 and abs(ang) < 1e-3 and not self.crop_mode:
+                self.params["crop"] = None
+            else:
+                self.params["crop"] = [round(float(v), 6) for v in R.auto_crop(W, H_, ang, ar)]
+        if self.crop_mode:
+            self._crop_edit = list(self.params["crop"] or [0, 0, 1, 1])
+            self.canvas.update()
+            self._update_crop_label()
+            self.autosave_timer.start()
+        else:
+            self._reprep()
+
+    def _angle_changed(self, quick):
+        if self.base is None:
+            return
+        W, H_ = self._base_wh()
+        self._ref_scale()
+        ang = float(self.params.get("angle", 0) or 0)
+        if self.params.get("crop"):
+            self.params["crop"] = [round(float(v), 6) for v in R.fit_crop(W, H_, ang, self.params["crop"])]
+        if self.crop_mode:
+            ar = self.crop_aspect()
+            self._crop_edit = list(self.params["crop"]) if self.params.get("crop") else (
+                R.auto_crop(W, H_, ang, ar) if abs(ang) > 1e-3 else [0, 0, 1, 1])
+        self._update_crop_label()
+        if quick:
+            self.prep_timer.start()
+        else:
+            self._reprep()
+
+    def auto_straighten(self, *_):
+        if self.base is None or self.is_video():
+            return
+        a = R.auto_straighten(self.base)
+        if a is None:
+            self.status.emit("Couldn't find a clear horizon or upright lines to level by.")
+            return
+        self.params["angle"] = float(a)
+        self.sliders["angle"].set_value(float(a))
+        self.status.emit(f"Turned {a:+.2f}° to level the photo.")
+        core.alog(f"Develop: auto straighten {a:+.2f}")
+        self._angle_changed(False)
+
+    def reset_crop(self, *_):
+        self.params.update(angle=0.0, crop=None, aspect="Original")
+        self.sliders["angle"].set_value(0.0)
+        self.aspect_box.setCurrentText("Original")
+        if self.crop_mode:
+            self._crop_edit = [0, 0, 1, 1]
+        self._update_crop_label()
+        self._reprep()
+
+    def _update_crop_label(self):
+        if self.base is None:
+            self.crop_lbl.setText("")
+            return
+        W, H_ = self._base_wh()
+        p = self.params
+        ang = float(p.get("angle", 0) or 0)
+        crop = self._crop_edit if self.crop_mode else p.get("crop")
+        if R.place(0, 0, p.get("spots_ref") or (W, H_), W, H_) is None:
+            self.crop_lbl.setText("The crop was made on a photo of another shape and isn't used here.")
+        elif R.is_identity(W, H_, ang, crop):
+            self.crop_lbl.setText(f"Not cropped ({W} x {H_}).")
+        else:
+            _, ow, oh = R.geometry(W, H_, ang, crop)
+            self.crop_lbl.setText(f"Result {ow} x {oh} from {W} x {H_}" + (f", turned {ang:+.2f}°" if abs(ang) > 1e-3 else ""))
+
+    # ================================================================ prepared photo
+    def _reprep(self):
+        """Redo spots / dust / crop on the developed photo (in the background)."""
+        self.prep_timer.stop()
+        if self.base is None or self.loading or self.provisional or self.is_video():
+            return
+        self.prep_token += 1
+        token = self.prep_token
+        base = self.base
+        p = copy.deepcopy(self.params)
+        dust = list(self.dust_spots) if p.get("auto_dust") else []
+        if self.crop_mode:
+            p["crop"] = [0, 0, 1, 1]
+        self.autosave_timer.start()
+
+        def work():
+            try:
+                img = C.prepare(base, p, dust)
+                self.bridge.message.emit("prepared", (token, base, img, analysis_of(img)))
+            except Exception as e:
+                core.alog(f"Develop: spots/crop failed: {e}", "error", exc=True)
+                self.bridge.message.emit("render_error", e)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _prepared(self, token, base, img, an):
+        if token != self.prep_token or base is not self.base:
+            return
+        old = self.canvas.size_img
+        self.src, self.analysis = img, an
+        self.src_ver += 1
+        self.levels = {}
+        with self.ctx_lock:
+            self.ctx_cache = (None, None)
+        self._set_geom()
+        h, w = img.shape[:2]
+        self.canvas.set_photo_size(w, h, keep=(old == (w, h)))
+        self._update_crop_label()
+        ib = getattr(self, "_info_base", None)
+        if ib:
+            name, bits, rep = ib
+            bh, bw = self.base.shape[:2]
+            crop = f", cropped from {bw} x {bh}" if self.geom is not None and not self.crop_mode else ""
+            self._set_info(f"{name}  -  {w} x {h}, {bits}-bit{rep}{crop}")
+        self.request(True)
+
+    @staticmethod
+    def _visualize(part, width_scaled):
+        """Strong black-and-white local contrast: dust and specks stand out."""
+        f = C.to_float(part)
+        lum = cv2.GaussianBlur(f.mean(2), (0, 0), 0.8)            # tame the grain a little
+        sig = max(1.5, 0.003 * width_scaled)
+        bg = cv2.GaussianBlur(lum, (0, 0), sig)
+        v = np.clip(0.5 + 5.0 * (lum / np.maximum(bg, 1e-3) - 1), 0, 1).astype(np.float32)
+        return np.repeat(v[..., None], 3, axis=2)
+
+    def _histogram(self, r):
+        an, src = r.get("an"), r.get("src")
+        if an is None or src is None:
+            return
+        steps = [] if r["original"] else C.build_steps(r["params"], r["steps"])
+        key = (r["ver"], json.dumps(steps, sort_keys=True, default=str))
+        if key == self._hist_key:
+            return
+        self._hist_key = key
+        ctx = self._ctx(steps) if steps else {}
+        w = src.shape[1]
+        out = C.run_steps(an, steps, dict(ctx, scale=an.shape[1] / max(w, 1), full_width=w)) if steps else an
+        self.bridge.message.emit("hist", DTL.histogram(out))
 
     # ================================================================ rendering
     def _ctx(self, steps):
@@ -1278,7 +2068,9 @@ class DevelopTab(QtWidgets.QWidget):
             self.req = {"params": self._eff_params(copy.deepcopy(self.params)), "steps": copy.deepcopy(self.action_steps),
                         "clip": self.clip_chk.isChecked(),
                         "zoom": z, "ox": ox, "oy": oy, "cw": cw, "ch": ch, "quick": not full,
-                        "original": self.orig_chk.isChecked(), "src": self.src, "ver": self.src_ver}
+                        "original": self.orig_chk.isChecked(), "src": self.src, "ver": self.src_ver,
+                        "split": self.split_chk.isChecked(), "outclip": self.hist.show_clip,
+                        "visualize": self.vis_chk.isChecked(), "an": self.analysis}
         self.req_event.set()
         if not full:
             self.full_timer.start()
@@ -1336,16 +2128,34 @@ class DevelopTab(QtWidgets.QWidget):
         a0, b0 = max(0, sx0 - margin_s), max(0, sy0 - margin_s)
         a1, b1 = min(Ww, sx1 + margin_s), min(Hh, sy1 + margin_s)
         ctx.update(scale=scale, full_width=w)
-        if steps:
+        if r.get("visualize"):
+            out = self._visualize(lv[b0:b1, a0:a1], w * scale)
+        elif steps:
             out = self._run_cached(lv, (b0, b1, a0, a1), steps, ctx,
                                    key=(r["ver"], round(scale, 6), a0, b0, a1, b1), slot=q)
         else:
             out = C.to_float(lv[b0:b1, a0:a1])
         out = out[sy0 - b0:sy0 - b0 + (sy1 - sy0), sx0 - a0:sx0 - a0 + (sx1 - sx0)]
         dw, dh = max(1, int(round(vw * z))), max(1, int(round(vh * z)))
+        interp = cv2.INTER_NEAREST if z >= 2 and q == 1 else cv2.INTER_LINEAR
         if out.shape[1] != dw or out.shape[0] != dh:
-            interp = cv2.INTER_NEAREST if z >= 2 and q == 1 else cv2.INTER_LINEAR
             out = cv2.resize(out, (dw, dh), interpolation=interp)
+        if r.get("outclip") and steps and not r.get("visualize"):
+            hi = (out >= 0.998).any(axis=2)
+            lo = (out <= 0.002).all(axis=2)
+            out = out.copy()
+            out[hi] = (1.0, 0.15, 0.15)
+            out[lo] = (0.15, 0.35, 1.0)
+        if r.get("split") and steps and not r.get("visualize"):
+            before = C.to_float(lv[sy0:sy1, sx0:sx1])
+            if before.shape[1] != dw or before.shape[0] != dh:
+                before = cv2.resize(before, (dw, dh), interpolation=interp)
+            mid = int(round((cw / 2 - max(0, (cw - dw) // 2))))
+            mid = min(max(mid, 0), dw)
+            out = out.copy()
+            out[:, :mid] = before[:, :mid]
+            if 0 < mid < dw:
+                out[:, mid] = 1.0
         rgb = (np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8)
         if r.get("clip"):
             rgb = self._clip_overlay(rgb, lv[sy0:sy1, sx0:sx1], dw, dh)
@@ -1433,6 +2243,8 @@ class DevelopTab(QtWidgets.QWidget):
                 t0 = time.time()
                 rgb, dx, dy = self._render(r)
                 self.bridge.message.emit("frame", (np_to_qimage(rgb), dx, dy, r["quick"], time.time() - t0))
+                if not r["quick"]:
+                    self._histogram(r)
             except Exception as e:
                 core.alog(f"Develop preview failed: {e}", "error", exc=True)
                 self.bridge.message.emit("render_error", e)
@@ -1445,6 +2257,22 @@ class DevelopTab(QtWidgets.QWidget):
                 self.zoom_lbl.setText(f"{self.canvas.zoom * 100:.0f}%   preview {secs * 1000:.0f} ms")
         elif kind == "loaded":
             self._loaded(*payload)
+        elif kind == "prepared":
+            self._prepared(*payload)
+        elif kind == "hist":
+            self.hist.set_data(*payload)
+        elif kind == "dustmap":
+            self._dustmap_done(*payload)
+        elif kind == "dust_progress":
+            i, n, name = payload
+            self.status.emit(f"Making the dust map... photo {min(i + 1, n)} of {n} {name}")
+        elif kind == "dust_spots":
+            path, spots = payload
+            if str(path) == str(self.src_info.get("path")):
+                self.dust_spots = spots
+                self._update_dust_label()
+                if self.params.get("auto_dust"):
+                    self._reprep()
         elif kind == "provisional":
             self._provisional(*payload)
         elif kind == "load_error":
@@ -1491,6 +2319,12 @@ class DevelopTab(QtWidgets.QWidget):
             self.status.emit(f"Preview problem: {payload} - details in the log.")
 
     def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape and (self.crop_mode or self.canvas.tool is not None):
+            if self.crop_mode:
+                self.toggle_crop(False)
+            else:
+                self.toggle_spot_tool(False)
+            return
         if e.key() == Qt.Key_Backslash and not e.isAutoRepeat():
             self.orig_chk.setChecked(True)
         else:
@@ -1503,6 +2337,8 @@ class DevelopTab(QtWidgets.QWidget):
             super().keyReleaseEvent(e)
 
     def close(self):
+        if self._dust_stop is not None:
+            self._dust_stop.set()
         self.flush_settings()
         self.closing = True
         self.req_event.set()

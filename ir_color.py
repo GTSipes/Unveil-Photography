@@ -574,6 +574,12 @@ def default_params():
         "vibrance": 0, "brightness": 0, "contrast": 0,
         "shadow_tone": 0, "highlight_tone": 0,
         "glow": 0, "glow_radius": 0.6,
+        # detail (ir_retouch): amounts 0..100 (clarity, texture, dehaze -100..100)
+        "nr_lum": 0, "nr_color": 0, "sharpen": 0, "sharpen_radius": 1.0, "sharpen_mask": 0,
+        "clarity": 0, "texture": 0, "dehaze": 0,
+        # retouch and geometry (applied to the photo before the recipe; see prepare())
+        "spots": [], "spots_ref": None, "auto_dust": False,
+        "angle": 0.0, "crop": None, "aspect": "Original",
     }
 
 
@@ -606,6 +612,10 @@ def build_steps(params, action_steps=()):
     g = wb_gains(p)
     if not np.allclose(g, 1) or p["exposure"]:
         steps.append({"op": "white_balance", "gains": g.tolist(), "ev": p["exposure"]})
+    if p["nr_lum"] or p["nr_color"]:
+        steps.append({"op": "noise_reduction", "luminance": p["nr_lum"], "color": p["nr_color"]})
+    if p["dehaze"]:
+        steps.append({"op": "dehaze", "amount": p["dehaze"]})
     late = []                       # steps that run after the colour sliders (see lift_to_params)
     for s in action_steps or []:
         if s.get("enabled", True) and s.get("supported", True):
@@ -629,8 +639,13 @@ def build_steps(params, action_steps=()):
         steps.append({"op": "split_tone", "shadows": p["shadow_tone"], "highlights": p["highlight_tone"]})
     if p["brightness"] or p["contrast"]:
         steps.append({"op": "brightness_contrast", "brightness": p["brightness"], "contrast": p["contrast"]})
+    if p["clarity"] or p["texture"]:
+        steps.append({"op": "local_contrast", "clarity": p["clarity"], "texture": p["texture"]})
     if p["glow"]:
         steps.append({"op": "glow", "amount": p["glow"], "radius": p["glow_radius"]})
+    if p["sharpen"]:
+        steps.append({"op": "sharpen", "amount": p["sharpen"], "radius": p["sharpen_radius"],
+                      "masking": p["sharpen_mask"]})
     return steps
 
 
@@ -790,10 +805,13 @@ def op_eir(img, st, vis=0, ir=2, pct=8.0, lum_pct=50.0, a=0.5, b=1.0, c=0.12, vg
 
 def step_margin(steps, full_width, scale):
     """Extra pixels a crop needs around it (for blur-based steps)."""
+    import ir_retouch as R
     m = 0
-    for s in steps:
+    for s in steps:                    # each blur-based step needs the context of the ones before it too
         if s.get("op") == "glow":
-            m = max(m, int(3 * float(s.get("radius", 0.6)) / 100 * full_width * scale) + 2)
+            m += int(3 * float(s.get("radius", 0.6)) / 100 * full_width * scale) + 2
+        else:
+            m += R.detail_margin(s, full_width, scale)
     return m
 
 
@@ -845,6 +863,20 @@ def run_step(img, s, ctx, i):
     elif op == "glow":
         r = float(s.get("radius", 0.6)) / 100 * ctx.get("full_width", img.shape[1]) * ctx.get("scale", 1.0)
         out = op_glow(img, s.get("amount", 0), r)
+    elif op in ("noise_reduction", "sharpen", "local_contrast", "dehaze"):
+        import ir_retouch as R
+        sc, fw = ctx.get("scale", 1.0), ctx.get("full_width", img.shape[1])
+        if op == "noise_reduction":
+            out = R.op_noise_reduction(img, s.get("luminance", 0), s.get("color", 0), sc)
+        elif op == "sharpen":
+            out = R.op_sharpen(img, s.get("amount", 0), s.get("radius", 1.0), s.get("masking", 0), sc)
+        elif op == "local_contrast":
+            out = R.op_local_contrast(img, s.get("clarity", 0), s.get("texture", 0), fw, sc)
+        else:
+            stats = ctx.setdefault("stats", {})
+            if ctx.get("measure") or i not in stats:
+                stats[i] = R.dehaze_stats(img)
+            out = R.op_dehaze(img, s.get("amount", 0), stats[i], fw, sc)
     else:
         return img
     mode, opac = s.get("blend", "normal"), float(s.get("opacity", 1.0))
@@ -907,12 +939,13 @@ def measure(steps, analysis_img, full_width):
     automatic steps (Auto Levels), so preview and export match."""
     ctx = {"stats": {}, "measure": True, "full_width": full_width,
            "scale": analysis_img.shape[1] / max(full_width, 1)}
-    if any(s.get("op") in ("auto_levels", "eir") for s in steps):
+    if any(s.get("op") in AUTO_OPS for s in steps):
         run_steps(analysis_img, steps, ctx)
     ctx.pop("measure", None)
     return ctx
 
 
+AUTO_OPS = ("auto_levels", "eir", "dehaze")      # steps whose values are measured on the whole photo
 RENDER_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))   # strips coloured at once (memory: ~0.5 GB each)
 
 
@@ -933,7 +966,7 @@ def render_full(src_u, steps, ctx, rows=640, progress=None, workers=None):
         return y1
 
     workers = RENDER_WORKERS if workers is None else max(1, workers)
-    unmeasured = any(s.get("op") in ("auto_levels", "eir") and i not in c.get("stats", {})
+    unmeasured = any(s.get("op") in AUTO_OPS and i not in c.get("stats", {})
                      for i, s in enumerate(steps))
     if unmeasured:                 # automatic steps would measure on the first strip: keep one at a time
         workers = 1
@@ -1640,3 +1673,23 @@ def load_look(path):
     d = json.loads(Path(path).read_text(encoding="utf-8"))
     return {"name": d.get("name", Path(path).stem), "about": d.get("about", ""),
             "params": d.get("params", {}), "steps": d.get("steps", [])}
+
+
+# ============================================================ retouch + geometry
+def prepare(img, params, dust_spots=()):
+    """The photo the recipe works on: spots and dust removed, then straightened
+    and cropped (ir_retouch). Manual spots and the crop are left out on a photo
+    the other way round or another shape than the one they were made on
+    (e.g. settings pasted from a landscape photo onto a portrait one)."""
+    import ir_retouch as R
+    p = merge_params(params)
+    h, w = img.shape[:2]
+    ref = p.get("spots_ref") or (w, h)
+    same_shape = R.place(0, 0, ref, w, h) is not None
+    spots = p.get("spots") if same_shape else []
+    out = img
+    if spots or dust_spots:
+        out = R.apply_spots(out, spots, ref, dust_spots)
+    if same_shape:
+        out = R.apply_geometry(out, p.get("angle", 0.0), p.get("crop"))
+    return out

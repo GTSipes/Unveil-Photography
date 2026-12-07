@@ -74,6 +74,7 @@ class SettingsTab(QtWidgets.QWidget):
         self.bridge = Bridge()
         self.bridge.message.connect(lambda kind, v: kind == "tools" and (self.dt_lbl.setText(v[0]),
                                                                          self.gimp_lbl.setText(v[1])))
+        self.bridge.message.connect(lambda kind, v: kind == "selftest" and self._self_test_done(*v))
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
 
@@ -108,6 +109,11 @@ class SettingsTab(QtWidgets.QWidget):
         s.row(QtWidgets.QLabel(str(logs)), button("Open", lambda: open_folder(logs)), None, label="Logs")
         s.row(hint("Settings, the cleaning queue, saved looks and the per-camera blur models live here. "
                    "They are shared with the old IR Hotpixel Cleaner window."))
+        self.test_btn = button("Run self-test", self.run_self_test,
+                               "Check that Unveil works on this computer: every engine and tab is tried on "
+                               "made-up test pictures (about a minute). Your photos and settings aren't touched.")
+        self.test_lbl = hint("", wrap=True)
+        s.row(self.test_btn, self.test_lbl, label="Self-test")
         lay.addWidget(s)
 
         s = Section("Blur check", key="settings:blur")
@@ -172,6 +178,44 @@ class SettingsTab(QtWidgets.QWidget):
             fv = ver(ff, _ffmpeg_version) if ff and Path(ff).exists() else "not found"
             self.bridge.message.emit("tools", (f"{dv}   |   GIMP {gv or 'not found'}   |   ffmpeg {fv}", plug))
         threading.Thread(target=work, daemon=True).start()
+
+    def run_self_test(self, *_):
+        """tests/run_tests.py in a separate Python (no window), results shown when done."""
+        import threading
+        script = core.HERE / "tests" / "run_tests.py"
+        if not script.is_file():
+            QtWidgets.QMessageBox.information(self, "Self-test", f"The self-test isn't here: {script}")
+            return
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+            exe = exe.with_name("python.exe")
+        self.test_btn.setEnabled(False)
+        self.test_lbl.setText("Running... (about a minute)")
+        core.alog("Settings: self-test started")
+
+        def work():
+            try:
+                kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                r = subprocess.run([str(exe), "-u", str(script)], capture_output=True, text=True, timeout=1800,
+                                   cwd=str(core.HERE), encoding="utf-8", errors="replace", **kw)
+                out = (r.stdout or "") + (("\n" + r.stderr[-3000:]) if r.returncode and r.stderr else "")
+                self.bridge.message.emit("selftest", (r.returncode, out))
+            except Exception as e:
+                self.bridge.message.emit("selftest", (-1, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _self_test_done(self, code, text):
+        self.test_btn.setEnabled(True)
+        last = [ln for ln in text.strip().splitlines() if ln.strip()][-1:] or ["no output"]
+        self.test_lbl.setText(("All passed: " if code == 0 else "Problems found: ") + last[0])
+        core.alog(f"Settings: self-test finished ({code}): {last[0]}")
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Self-test")
+        box.setText(("Everything works." if code == 0 else "Some checks failed - details below.") +
+                    "\n" + last[0])
+        box.setDetailedText(text)
+        box.setIcon(QtWidgets.QMessageBox.Information if code == 0 else QtWidgets.QMessageBox.Warning)
+        box.show()
 
     def _install_plugin(self):
         from . import gimp as G

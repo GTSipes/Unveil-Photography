@@ -334,6 +334,7 @@ class PhotoCanvas(QtWidgets.QWidget):
         self.picking = False
         self.message = "Open a photo, or drag one here."
         self.overlay = None            # (x0, y0, x1, y1) in image fractions, drawn as a box
+        self.tool = None               # an editing tool (spots, crop): gets mouse input first, draws on top
         self._drag = None
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
 
@@ -391,6 +392,24 @@ class PhotoCanvas(QtWidgets.QWidget):
         dy = max(0.0, (self.height() - h * self.zoom) / 2)
         return self.ox + (x - dx) / self.zoom, self.oy + (y - dy) / self.zoom
 
+    def to_screen(self, ix, iy):
+        """Image pixels -> widget position (inverse of to_image)."""
+        if not self.size_img:
+            return 0.0, 0.0
+        w, h = self.size_img
+        dx = max(0.0, (self.width() - w * self.zoom) / 2)
+        dy = max(0.0, (self.height() - h * self.zoom) / 2)
+        return dx + (ix - self.ox) * self.zoom, dy + (iy - self.oy) * self.zoom
+
+    def set_tool(self, tool):
+        """An object with press(ix, iy, event) -> bool, move(ix, iy, event),
+        release(ix, iy, event), hover(ix, iy), paint(painter, canvas), key(event) -> bool
+        (any may be missing), or None."""
+        self.tool = tool
+        self.setMouseTracking(tool is not None)
+        self.setCursor(Qt.CrossCursor if tool is not None else Qt.ArrowCursor)
+        self.update()
+
     # --- drawing
     def show_frame(self, qimg, dx, dy):
         self.img = qimg
@@ -423,6 +442,12 @@ class PhotoCanvas(QtWidgets.QWidget):
                     p.setPen(QtGui.QPen(QtGui.QColor(color), 2))
                     p.drawRect(r)
                     p.drawText(r.topLeft() + QtCore.QPointF(4, 14), label)
+            if self.tool is not None and hasattr(self.tool, "paint") and self.size_img:
+                p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                try:
+                    self.tool.paint(p, self)
+                except Exception:
+                    pass
         if self.message:
             p.setPen(QtGui.QColor(COLORS["muted"]))
             p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.message)
@@ -453,11 +478,28 @@ class PhotoCanvas(QtWidgets.QWidget):
             self.setCursor(Qt.ArrowCursor)
             self.picked.emit(ix, iy)
             return
-        if e.button() == Qt.LeftButton:
+        if self.tool is not None and hasattr(self.tool, "press"):
+            ix, iy = self.to_image(pos.x(), pos.y())
+            if self.tool.press(ix, iy, e):
+                self._tool_drag = True
+                self.update()
+                return
+        if e.button() == Qt.LeftButton or (e.button() == Qt.MiddleButton and self.tool is not None):
             self._drag = (pos.x(), pos.y(), self.ox, self.oy)
             self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
+        if getattr(self, "_tool_drag", False) and self.tool is not None:
+            pos = e.position()
+            if hasattr(self.tool, "move"):
+                self.tool.move(*self.to_image(pos.x(), pos.y()), e)
+            self.update()
+            return
+        if self.tool is not None and not self._drag and hasattr(self.tool, "hover"):
+            pos = e.position()
+            self.tool.hover(*self.to_image(pos.x(), pos.y()))
+            self.update()
+            return
         if self._drag:
             x0, y0, ox, oy = self._drag
             pos = e.position()
@@ -467,13 +509,20 @@ class PhotoCanvas(QtWidgets.QWidget):
             self.viewChanged.emit(True)
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "_tool_drag", False):
+            self._tool_drag = False
+            if self.tool is not None and hasattr(self.tool, "release"):
+                pos = e.position()
+                self.tool.release(*self.to_image(pos.x(), pos.y()), e)
+            self.update()
+            return
         if self._drag:
             self._drag = None
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.CrossCursor if self.tool is not None else Qt.ArrowCursor)
             self.viewChanged.emit(False)
 
     def mouseDoubleClickEvent(self, e):
-        if not self.size_img:
+        if not self.size_img or self.tool is not None:
             return
         pos = e.position()
         if self.zoom < 0.999:
@@ -501,7 +550,16 @@ class PhotoCanvas(QtWidgets.QWidget):
         self.clamp()
         self.viewChanged.emit(True)
 
+    def leaveEvent(self, e):
+        if self.tool is not None and hasattr(self.tool, "hover"):
+            self.tool.hover(None, None)
+            self.update()
+        super().leaveEvent(e)
+
     def keyPressEvent(self, e):
+        if self.tool is not None and hasattr(self.tool, "key") and self.tool.key(e):
+            self.update()
+            return
         if e.key() == Qt.Key_F:
             self.fit()
         elif e.key() == Qt.Key_1:

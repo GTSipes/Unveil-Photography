@@ -184,8 +184,14 @@ def copy_metadata(src, dst, keep_orientation=False):
     exe = shutil.which("exiftool")
     if not exe:
         return False
+    extra = []
+    if not keep_orientation:
+        # a rendered (possibly cropped) photo: the source's small preview pictures and
+        # stored size would be wrong, so they aren't copied
+        extra = ["-Orientation=", "-IFD1:all=", "-PreviewImage=", "-ThumbnailImage=",
+                 "-ExifIFD:ExifImageWidth=", "-ExifIFD:ExifImageHeight="]
     subprocess.run([exe, "-q", "-q", "-overwrite_original", "-TagsFromFile", str(src),
-                    "-all:all", *([] if keep_orientation else ["-Orientation="]), str(dst)],
+                    "-all:all", *extra, str(dst)],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_no_window())
     return True
 

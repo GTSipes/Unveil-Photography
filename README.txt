@@ -46,9 +46,23 @@ Tabs (hover over a tab for a reminder)
             labels; import from a memory card; Clean selected; Develop selected
   Clean     remove hot pixels into the output folder (photos and videos); queue; watch
   Review    blur check, missed focus, soft burst frames; Keep/Delete; train per camera
-  Develop   colour a photo or video; save full size; Send to GIMP and back
+  Develop   colour a photo or video; spots, sensor dust, crop/straighten, noise,
+            sharpening, clarity/texture/dehaze; save full size; Send to GIMP and back
   Combine   blend two shots (UV + visible, IR + visible), lined up automatically
-  Settings  outside programs (Darktable, GIMP, ffmpeg), GIMP plugin, data and logs
+  Settings  outside programs (Darktable, GIMP, ffmpeg), GIMP plugin, data and logs,
+            Run self-test (checks Unveil works on this computer)
+
+Spots, dust and crop (Develop)
+  Spots and dust: click "Remove spots", then click each spot (Heal, Clone, or Dust
+  shadow, which keeps the detail underneath). "Find spots" makes faint dust stand
+  out. A dust map (Make dust map..., from 10+ photos of plain sky at f/11 or
+  smaller) lets "Remove sensor dust automatically" clean every photo from that
+  camera, including in Develop selected. Works with any camera and photo size;
+  each camera/size gets its own map.
+  Crop and straighten: drag the box; Auto straighten levels horizons.
+  Saving: TIFF/PNG are 16-bit for GIMP, Photoshop, Krita, Affinity... ;
+  "Layers for GIMP / Krita (.ora)" keeps the finished photo, the photo before the
+  look, the photo without spot removal and the removed spots as layers.
 
 Videos (AVI, MOV, MP4)
   Clean the video in the Clean tab, then open it in Develop (the cleaned copy is
