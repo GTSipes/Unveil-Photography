@@ -46,11 +46,36 @@ Tabs (hover over a tab for a reminder)
             labels; import from a memory card; Clean selected; Develop selected
   Clean     remove hot pixels into the output folder (photos and videos); queue; watch
   Review    blur check, missed focus, soft burst frames; Keep/Delete; train per camera
-  Develop   colour a photo or video; spots, sensor dust, crop/straighten, noise,
-            sharpening, clarity/texture/dehaze; save full size; Send to GIMP and back
+  Develop   colour a photo or video; highlight roll-off + tone equalizer; lens
+            correction; spots, sensor dust, crop/straighten/perspective; local
+            adjustments with masks; noise, sharpening, clarity/texture/dehaze;
+            save full size; Send to GIMP and back
   Combine   blend two shots (UV + visible, IR + visible), lined up automatically
   Settings  outside programs (Darktable, GIMP, ffmpeg), GIMP plugin, data and logs,
             Run self-test (checks Unveil works on this computer)
+
+Camera profiles (Develop) - any camera, e.g. Nikon D90, Canon EOS R6 Mark II (CR3)
+  Lens correction and noise profiles come from darktable's install (lensfun database
+  and noiseprofiles.json, found automatically; Settings shows what was found). Newer
+  lensfun XML files can go in the data folder's "lensfun" folder (Settings > Open).
+  Lens correction: distortion, colour fringing (off by default - visible-light data),
+  vignetting; the lens is picked from the photo's EXIF, or choose it.
+  Flat field: Make flat field... from shots of an evenly lit target with the same
+  lens / filter / focal length / aperture - removes IR hotspots and vignetting.
+  Noise reduction measures each photo's own noise (shaped by the camera's profile
+  at its ISO), so strength 50 means the same on every camera and ISO.
+
+Highlights and tone equalizer (Develop)
+  RAW photos are developed with 2 stops of room above white. Tone curve: Clip (as
+  before), Sigmoid (darktable-style roll-off: mid-grey stays, highlights keep detail
+  and colour) or Soft highlights. Tone equalizer: brighten / darken by brightness
+  zone through an edge-aware mask.
+
+Local adjustments (Develop)
+  + Gradient / + Ellipse: drag on the photo; + Range only: by brightness, a channel
+  (e.g. blue for an IR sky), hue or saturation. Each has exposure, contrast,
+  highlights, shadows, saturation, hue, temperature, tint, clarity, dehaze and
+  sharpness. Masks follow crop and perspective. Show mask paints them red.
 
 Spots, dust and crop (Develop)
   Spots and dust: click "Remove spots", then click each spot (Heal, Clone, or Dust
@@ -59,7 +84,8 @@ Spots, dust and crop (Develop)
   smaller) lets "Remove sensor dust automatically" clean every photo from that
   camera, including in Develop selected. Works with any camera and photo size;
   each camera/size gets its own map.
-  Crop and straighten: drag the box; Auto straighten levels horizons.
+  Crop and straighten: drag the box; Auto straighten levels horizons; Vertical /
+  Horizontal tilt and Auto upright fix converging lines (keystone).
   Saving: TIFF/PNG are 16-bit for GIMP, Photoshop, Krita, Affinity... ;
   "Layers for GIMP / Krita (.ora)" keeps the finished photo, the photo before the
   look, the photo without spot removal and the removed spots as layers.

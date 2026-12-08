@@ -756,6 +756,309 @@ def _():
     return "spot healed, crop 480x450, 4 layers"
 
 
+def _tiff_blob(entries, exif=None):
+    """A little-endian TIFF with IFD0 entries [(tag, 'ascii'|'short'|'rational', value)] (+ an EXIF IFD)."""
+    import struct
+
+    def ifd(ents, start):
+        ents = sorted(ents)
+        head = struct.pack("<H", len(ents))
+        data = b""
+        body_start = start + 2 + 12 * len(ents) + 4
+        rows = b""
+        for tag, typ, val in ents:
+            if typ == "ascii":
+                raw = val.encode() + b"\0"
+                t, cnt = 2, len(raw)
+            elif typ == "short":
+                raw = struct.pack("<H", val)
+                t, cnt = 3, 1
+            elif typ == "long":
+                raw = struct.pack("<I", val)
+                t, cnt = 4, 1
+            else:
+                vals = val if isinstance(val, (list, tuple)) else [val]
+                raw = b"".join(struct.pack("<II", int(round(v * 1000)), 1000) for v in vals)
+                t, cnt = 5, len(vals)
+            if len(raw) <= 4:
+                rows += struct.pack("<HHI", tag, t, cnt) + raw.ljust(4, b"\0")
+            else:
+                rows += struct.pack("<HHII", tag, t, cnt, body_start + len(data))
+                data += raw + (b"\0" if len(raw) % 2 else b"")
+        return head + rows + struct.pack("<I", 0) + data
+    ents = list(entries)
+    first = ifd(ents + ([(0x8769, "long", 0)] if exif else []), 8)
+    if exif:
+        ex_off = 8 + len(first)
+        first = ifd(ents + [(0x8769, "long", ex_off)], 8)
+        return b"II*\0" + struct.pack("<I", 8) + first + ifd(exif, ex_off)
+    return b"II*\0" + struct.pack("<I", 8) + first
+
+
+def _box(typ, payload):
+    import struct
+    return struct.pack(">I", 8 + len(payload)) + typ.encode() + payload
+
+
+@check("camera data: CR3 (Canon EOS R6 Mark II), NEF-style TIFF and JPEG EXIF")
+def _():
+    import ir_meta as M
+    cmt1 = _tiff_blob([(0x010F, "ascii", "Canon"), (0x0110, "ascii", "Canon EOS R6m2"), (0x0112, "short", 6)])
+    cmt2 = _tiff_blob([(0x829D, "rational", 8.0), (0x8827, "short", 6400), (0x920A, "rational", 35.0),
+                       (0xA434, "ascii", "RF24-105mm F4 L IS USM")])
+    canon_uuid = bytes.fromhex("85c0b687820f11e08111f4ce462b6a48")
+    moov = _box("moov", _box("uuid", canon_uuid + _box("CMT1", cmt1) + _box("CMT2", cmt2)))
+    f = TMP / "IMG_0001.CR3"
+    f.write_bytes(_box("ftyp", b"crx \0\0\0\1crx isom") + moov + _box("mdat", b"\0" * 64))
+    m = M.read(f)
+    assert m["camera"] == "Canon EOS R6m2" and m["iso"] == 6400 and abs(m["fnumber"] - 8) < 1e-6, m
+    assert m["focal"] == 35 and m["lens"] == "RF24-105mm F4 L IS USM" and m["orientation"] == 6, m
+    t = TMP / "nef_like.tif"
+    t.write_bytes(_tiff_blob([(0x010F, "ascii", "NIKON CORPORATION"), (0x0110, "ascii", "NIKON D90")],
+                             exif=[(0x8827, "short", 3200), (0x829D, "rational", 14.0), (0x920A, "rational", 130.0)]))
+    m2 = M.read(t)
+    assert m2["camera"] == "NIKON D90" and m2["iso"] == 3200 and m2["focal"] == 130, m2
+    from PIL import Image
+    ex = Image.Exif()
+    ex[271], ex[272] = "Canon", "Canon EOS R6m2"
+    ex.get_ifd(0x8769)[34855] = 400
+    j = TMP / "r6.jpg"
+    Image.fromarray(scene(64, 48)).save(j, exif=ex.tobytes())
+    m3 = M.read(j)
+    assert m3["camera"] == "Canon EOS R6m2" and m3["iso"] == 400, m3
+
+
+LENSFUN_XML = """<lensdatabase version="1">
+  <mount><name>Canon RF</name><compat>Canon EF</compat></mount>
+  <camera><maker>Canon</maker><model>Canon EOS R6m2</model><model lang="en">EOS R6 Mark II</model>
+    <mount>Canon RF</mount><cropfactor>1</cropfactor></camera>
+  <camera><maker>Nikon Corporation</maker><model>Nikon D90</model><mount>Nikon F AF</mount><cropfactor>1.523</cropfactor></camera>
+  <lens><maker>Canon</maker><model>Canon RF 24-105mm F4L IS USM</model><mount>Canon RF</mount><cropfactor>1.0</cropfactor>
+    <calibration>
+      <distortion model="ptlens" focal="24.0" a="0.024775" b="-0.084337" c="0.064191"/>
+      <distortion model="ptlens" focal="105.0" a="0.013584" b="-0.046043" c="0.069072"/>
+      <tca model="poly3" focal="24.0" vr="1.0002511" vb="1.0000958"/>
+      <vignetting model="pa" focal="24" aperture="4" distance="1000" k1="-0.5432" k2="-0.6651" k3="0.4241"/>
+      <vignetting model="pa" focal="24" aperture="8" distance="1000" k1="-0.7077" k2="0.1" k3="0.0"/>
+    </calibration></lens>
+  <lens><maker>Canon</maker><model>Canon EF 24-105mm f/4L IS USM</model><mount>Canon EF</mount><cropfactor>1.0</cropfactor>
+    <calibration><distortion model="poly3" focal="24" k1="-0.02"/></calibration></lens>
+  <lens><maker>Nikon</maker><model>Nikon AF-S DX VR Zoom-Nikkor 18-200mm f/3.5-5.6G IF-ED</model><mount>Nikon F AF</mount>
+    <cropfactor>1.5</cropfactor><calibration><distortion model="ptlens" focal="18" a="0.03144" b="-0.10111" c="0.07201"/>
+    </calibration></lens>
+</lensdatabase>"""
+
+
+@check("lens correction: lensfun profiles for the R6 Mark II and D90, distortion fixed")
+def _():
+    import ir_lens as L
+    d = TMP / "lensfun"
+    d.mkdir(exist_ok=True)
+    (d / "test.xml").write_text(LENSFUN_XML, encoding="utf-8")
+    db = L.LensDB([d])
+    r6 = db.find_camera("Canon", "Canon EOS R6m2")
+    assert r6 and r6["crop"] == 1.0
+    best = db.find_lenses({"lens": "RF24-105mm F4 L IS USM"}, r6)
+    assert best and best[0]["model"] == "Canon RF 24-105mm F4L IS USM", [b["model"] for b in best]
+    assert db.find_lenses({"lens": "EF24-105mm f/4L IS USM"}, r6)[0]["model"].startswith("Canon EF"), "adapted EF lens"
+    d90 = db.find_camera("NIKON CORPORATION", "NIKON D90")
+    nk = db.find_lenses({"lens_range": (18.0, 200.0, 3.5, 5.6)}, d90)
+    assert nk and "18-200" in nk[0]["model"]
+    corr = L.Correction(best[0], 1.0, focal=24, fnumber=5.6, autoscale=False)
+    assert corr.dist["model"] == "ptlens" and corr.vig and -0.71 < corr.vig[0] < -0.54   # between f/4 and f/8
+    # a grid, distorted the way this lens distorts it, comes back straight
+    w, h = 900, 600
+    G = np.full((h, w), 0.8, np.float32)
+    G[:, ::60] = 0.1
+    G[::60, :] = 0.1
+    G = cv2.GaussianBlur(G, (0, 0), 1.0)
+    ud, _ = corr._units(w, h)
+    cx, cy = (w - 1) / 2, (h - 1) / 2
+    ru = np.linspace(0, 3, 20000)
+    rd = corr._rd(ru)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    r = np.hypot(xx - cx, yy - cy) * ud
+    f = np.where(r > 0, np.interp(r, rd, ru) / np.maximum(r, 1e-12), 1)
+    D = cv2.remap(G, (cx + (xx - cx) * f).astype(np.float32), (cy + (yy - cy) * f).astype(np.float32), cv2.INTER_LINEAR)
+    (mx, my), = corr.maps(w, h)
+    fixed = cv2.remap(D, mx, my, cv2.INTER_LINEAR)
+    e0, e1 = float(np.abs(D - G)[30:-30, 30:-30].mean()), float(np.abs(fixed - G)[30:-30, 30:-30].mean())
+    assert e1 < e0 * 0.35, (e0, e1)
+    g = corr.vignetting_gain(w, h)
+    assert abs(g[h // 2, w // 2] - 1) < 0.02 and g[0, 0] > 1.5
+    out = corr.apply((np.random.rand(301, 451, 3) * 65535).astype(np.uint16))
+    assert out.shape == (301, 451, 3) and out.dtype == np.uint16
+    # flat field: a hotspot divided out
+    yy, xx = np.mgrid[0:300, 0:450].astype(np.float32)
+    hot = 1 + 0.5 * np.exp(-((xx - 225) ** 2 + (yy - 150) ** 2) / (2 * 60 ** 2))
+    flat_shot = C.to_gamma(np.clip(np.dstack([0.3 * hot] * 3), 0, 1))
+    fm = L.flat_from([(flat_shot * 65535).astype(np.uint16)])
+    photo = C.to_gamma(np.clip(np.dstack([0.25 * hot] * 3), 0, 1)).astype(np.float32)
+    fl = C.to_linear(L.apply_flat(photo, fm))
+    assert fl[..., 1].std() / fl[..., 1].mean() < 0.03, fl[..., 1].std() / fl[..., 1].mean()
+    return f"distortion error {e0:.3f} -> {e1:.3f}"
+
+
+@check("noise: measured per photo, camera profile by ISO, noise reduction keeps detail")
+def _():
+    import ir_noise as N
+    import ir_retouch as R
+    rng = np.random.default_rng(4)
+    h, w = 900, 1300
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    lin = np.dstack([0.02 + 0.9 * (xx / w) * (0.3 + 0.7 * yy / h)] * 3) * np.array([0.8, 1, 0.6], np.float32)
+    A = np.array([4e-4, 2e-4, 6e-4])
+    B = np.array([2e-6, 1e-6, 3e-6])
+    noisy = C.to_gamma(np.clip(lin + rng.normal(0, 1, lin.shape) * np.sqrt(A * lin + B), 0, 1)).astype(np.float32)
+    m = N.fit(N.measure(noisy))
+    for c in range(3):
+        assert abs(m["A"][c] / A[c] - 1) < 0.2, (m["A"], A)
+    prof = {"noiseprofiles": [{"maker": "Canon", "models": [{"model": "EOS R6 Mark II", "profiles": [
+        {"iso": 100, "a": [1e-6, 1e-6, 1e-6], "b": [1e-9, 1e-9, 1e-9]},
+        {"iso": 6400, "a": [6e-5, 3e-5, 5e-5], "b": [2e-7, 2e-7, 2e-7]}]}]}]}
+    pf = TMP / "noiseprofiles.json"
+    pf.write_text(json.dumps(prof), encoding="utf-8")
+    P = N.load_profiles(pf)
+    a, b = N.profile_for(P, "Canon", "Canon EOS R6m2", 800)
+    assert 1e-6 < a[0] < 6e-5, a
+    mixed = N.fit(N.measure(noisy), (a, b))
+    assert mixed and mixed["A"][1] > 0
+    # on a clean, detailed photo noise reduction set high must not wash detail away
+    clean = cv2.GaussianBlur(C.to_float(scene(800, 600, 7)), (0, 0), 1.0)      # detail, no grain
+    cl = R.op_noise_reduction(clean, 80, 0, 1.0, N.fit(N.measure(clean)))
+    assert float(np.abs(cl - clean).mean()) < 0.01, float(np.abs(cl - clean).mean())
+    return f"A fitted {[round(x / y, 2) for x, y in zip(m['A'], A)]} of the truth"
+
+
+@check("tone: RAW headroom unchanged with 'clip', sigmoid keeps mid-grey, tone equalizer in strips")
+def _():
+    import ir_tone as T
+    base = C.to_float(scene(600, 400, 8))
+    dark = (C.to_gamma(C.to_linear(base) / 4) * 65535).astype(np.uint16)     # like a RAW developed with headroom
+    p = dict(C.default_params(), mixer=C.SWAP_RB)
+    a = C.run_steps(base, C.build_steps(p), {"scale": 1.0, "full_width": 600})
+    b = C.run_steps(C.to_float(dark), C.build_steps(p, [], 4.0), {"scale": 1.0, "full_width": 600})
+    assert float(np.abs(a - b).mean()) < 0.003, float(np.abs(a - b).mean())
+    prm = T.sigmoid_params(1.0, 4.0)
+    assert abs(T._sigmoid(np.float32(0.18), prm) - 0.18) < 1e-3 and abs(T._sigmoid(np.float32(4.0), prm) - 1) < 1e-3
+    q = dict(p, tone_curve="sigmoid", teq=[0, 0, 0.8, 0.3, 0, -0.5, -0.5], teq_smooth=60)
+    steps = C.build_steps(q, [], 4.0)
+    an = cv2.resize(C.to_float(dark), (300, 200), interpolation=cv2.INTER_AREA)
+    ctx = C.measure(steps, an, 600)
+    whole = C.run_steps(C.to_float(dark), steps, dict(ctx, scale=1.0, full_width=600))
+    strips = C.render_full(dark, steps, ctx, rows=90)
+    assert float(np.abs(whole - strips).max()) < 1e-4
+    assert whole.max() <= 1.0 and whole.min() >= 0.0
+
+
+@check("masks: local adjustments where drawn, follow a crop, same in strips")
+def _():
+    img = (C.to_float(scene(800, 600, 9)) * 0.6 + 0.2).astype(np.float32)
+    u16 = (img * 65535).astype(np.uint16)
+    adj = {"name": "e", "on": True, "shapes": [{"type": "ellipse", "x": -200, "y": 0, "rx": 80, "ry": 80,
+                                                 "angle": 0, "feather": 0.2}], "exposure": 1.0}
+    grad = {"name": "g", "on": True, "shapes": [{"type": "gradient", "x1": 0, "y1": -300, "x2": 0, "y2": 0}],
+            "saturation": -100}
+    p = dict(C.default_params(), local=[adj, grad], spots_ref=[800, 600])
+    steps = C.build_steps(p)
+    ctx = C.measure(steps, cv2.resize(img, (400, 300)), 800)
+    ctx.update(C.mask_context(p, 800, 600))
+    out = C.render_full(u16, steps, ctx, rows=70)
+    assert out[300, 200].mean() > img[300, 200].mean() + 0.1, "ellipse brightened its centre"
+    assert abs(out[300, 600].mean() - C.to_float(u16)[300, 600].mean()) < 0.01, "outside untouched"
+    top = out[20, 400]
+    assert top.max() - top.min() < 0.02, "gradient took colour out at the top"
+    whole = C.run_steps(C.to_float(u16), steps, dict(ctx, scale=1.0, full_width=800, origin=(0, 0)))
+    assert float(np.abs(whole - out).max()) < 1e-4
+    # cropped: the ellipse stays on the same part of the photo
+    pc = dict(p, crop=[0.0, 0.25, 0.5, 0.75])
+    work = C.prepare(u16, pc)
+    ctx2 = C.measure(C.build_steps(pc), cv2.resize(C.to_float(work), (200, 150)), work.shape[1])
+    ctx2.update(C.mask_context(pc, 800, 600))
+    out2 = C.render_full(work, C.build_steps(pc), ctx2)
+    assert out2.shape[:2] == (300, 400)
+    assert abs(out2[150, 200].mean() - out[300, 200].mean()) < 0.01
+
+
+@check("perspective: auto upright finds a tilted building, crop stays inside")
+def _():
+    import ir_retouch as R
+    h, w = 1000, 1500
+    img = np.full((h, w, 3), 0.6, np.float32)
+    img[700:] = 0.35
+    for x in range(150, 1400, 150):
+        cv2.rectangle(img, (x, 150), (x + 30, 900), (0.1, 0.1, 0.1), -1)
+    M = R._frame_matrix(w, h, 0, (7.0, 0, 28))
+    tilted = cv2.warpPerspective(img, np.linalg.inv(M), (w, h), borderMode=cv2.BORDER_REPLICATE)
+    a, pv, ph = R.auto_perspective(tilted, "vertical", 28)
+    assert abs(pv - 7.0) < 1.0 and abs(a) < 0.5, (a, pv, ph)
+    c = R.auto_crop(w, h, a, None, (pv, ph, 28))
+    assert R.crop_inside(w, h, a, c, persp=(pv, ph, 28))
+    out = R.apply_geometry(tilted, a, None, (pv, ph, 28))
+    assert out.shape[0] > 0.7 * h
+    return f"tilt {pv:+.1f} (true +7.0)"
+
+
+@check("develop tab: tone, lens, perspective and masks controls (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+
+    def wait(cond, secs=30):
+        t = time.time()
+        while time.time() - t < secs:
+            app.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+    d = TMP / "devtab2"
+    d.mkdir(exist_ok=True)
+    f = d / "LAND_01.png"
+    cv2.imwrite(str(f), cv2.cvtColor((C.to_float(scene(900, 600, 11)) * 65535).astype(np.uint16), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    try:
+        dv = w.develop
+        dv.load(f)
+        assert wait(lambda: not dv.loading and dv.base is not None)
+        dv.tone_box.setCurrentText("Sigmoid (darktable-style)")
+        dv._tone_changed()
+        assert dv.params["tone_curve"] == "sigmoid"
+        dv.add_adjustment("gradient")
+        assert dv.canvas.tool is dv.mask_tool and dv.mask_tool.adding == "gradient"
+        dv.shape_added({"type": "gradient", "x1": 450, "y1": 0, "x2": 450, "y2": 300})
+        dv._adj_slider("exposure", -1.0, False)
+        a = dv.params["local"][0]
+        assert a["shapes"][0]["type"] == "gradient" and a["exposure"] == -1.0
+        v = dv.shape_to_view(a["shapes"][0])
+        assert abs(v["x1"] - 450) < 1 and abs(v["y2"] - 300) < 1, v
+        dv.params["persp_v"] = 4.0
+        dv._angle_changed(False)
+        assert wait(lambda: dv.src.shape[:2] != (600, 900)), "perspective not applied"
+        v2 = dv.shape_to_view(a["shapes"][0])            # the shape moves with the photo
+        assert abs(v2["y2"] - v["y2"]) > 1
+        dv.lens_chk.setChecked(True)                      # no lens data for a PNG: must not break
+        assert wait(lambda: "lens" in dv.lens_lbl.text().lower() or "not" in dv.lens_lbl.text().lower(), 10)
+        dv.show_mask_chk.setChecked(True)
+        dv.request(True)
+        assert wait(lambda: dv.hist.hist is not None)
+        job = dv._save_job()
+        out = d / "LAND_01_t.tif"
+        dv._write(job, out, f)
+        assert cv2.imread(str(out), cv2.IMREAD_UNCHANGED).shape[:2] == dv.src.shape[:2]
+        dv.delete_adjustment()
+        assert dv.params["local"] == []
+    finally:
+        w.develop.flush_settings()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

@@ -317,7 +317,7 @@ def _bt709_lut():
     return _LUT["bt709"]
 
 
-def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None):
+def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0):
     """Self-contained raw conversion (rawpy is used only to read the data), so
     the output is the same on every computer and every LibRaw version:
     black level -> camera white balance -> edge-aware demosaic -> camera colour
@@ -343,6 +343,8 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None):
         wb = np.asarray(raw.daylight_whitebalance, np.float64)[:3]
     if np.all(wb > 0):
         rgb *= (wb / wb.min()).astype(np.float32)                              # as LibRaw: smallest = 1
+    if headroom != 1.0:                    # keep colours white balance pushed above white (Develop's tone curve)
+        rgb /= float(headroom)
     rgb = np.clip(rgb, 0, 1)
 
     cam_xyz = np.asarray(raw.rgb_xyz_matrix, np.float64)[:3, :3]
@@ -625,6 +627,21 @@ def _source_exif(src):
                     info["exif"][tag] = sub[tag]
     except Exception:
         pass
+    try:                                    # lens (and everything for CR3, which Pillow can't read)
+        import ir_meta
+        m = ir_meta.read(src)
+        info["make"] = info["make"] or (m.get("make") or "")
+        info["model"] = info["model"] or (m.get("model") or "")
+        for tag, key in ((33434, "exposure"), (33437, "fnumber"), (34855, "iso"), (37386, "focal"),
+                         (41989, "focal35")):
+            if tag not in info["exif"] and m.get(key):
+                info["exif"][tag] = m[key]
+        if m.get("lens"):
+            info["exif"][42036] = str(m["lens"])
+        if m.get("lens_range"):
+            info["exif"][42034] = tuple(float(x) for x in m["lens_range"])
+    except Exception:
+        pass
     return info
 
 
@@ -718,6 +735,12 @@ def write_dng(path, frame, src, wb=None):
         exif.append((36867, ASCII, str(ex[36867])[:19]))
     if 37386 in ex:
         exif.append((37386, RATIONAL, [float(ex[37386])]))
+    if 41989 in ex:
+        exif.append((41989, SHORT, [int(round(float(ex[41989])))]))      # focal length in 35 mm
+    if 42034 in ex:
+        exif.append((42034, RATIONAL, [float(v) for v in ex[42034]]))   # lens focal / aperture range
+    if 42036 in ex:
+        exif.append((42036, ASCII, str(ex[42036])[:120]))               # lens model
     exif.append((36864, 7, b"0230"))                       # ExifVersion (UNDEFINED)
 
     def layout(entries, start):

@@ -250,6 +250,21 @@ def export_with_settings(src, settings, out, progress=None, stop=None):
     """Batch Develop: export a video with saved Develop settings."""
     params = C.merge_params(settings.get("params") or {})
     steps = C.build_steps(params, settings.get("steps") or [])
-    ctx = C.measure(steps, analysis_strip(src), info(src)["width"])
+    meta = info(src)
+    ctx = C.measure(steps, analysis_strip(src), meta["width"])
+    ctx.update(video_context(src, params, meta))
     return export(src, out, steps, ctx, progress, stop)
+
+
+def video_context(src, params, meta=None):
+    """Noise model (measured on a frame) and mask placement for a video's frames."""
+    meta = meta or info(src)
+    out = C.mask_context(params, meta["width"], meta["height"])
+    if params.get("nr_lum") or params.get("nr_color"):
+        try:
+            import ir_noise as N
+            out["nlf"] = N.fit(N.measure(read_frame(src, int(meta["frames"] * 0.3))))
+        except Exception:
+            pass
+    return out
 

@@ -4,6 +4,7 @@ No GUI here; the Library tab runs develop_many() in a background thread."""
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 
 import cv2
@@ -15,7 +16,7 @@ SAVE_FORMATS = {"TIFF (16-bit)": ".tif", "JPEG": ".jpg", "PNG (16-bit)": ".png"}
 RAW_ENGINES = {"Unveil (fast)": "unveil", "Darktable": "darktable"}
 DT_BASE_EV = 1.0                  # same as Develop: Darktable's plain render is ~1 stop darker
 PER_PHOTO = ("wb", "temp", "tint", "exposure",      # belong to one photo, not to a look
-             "spots", "spots_ref", "angle", "crop", "aspect")
+             "spots", "spots_ref", "angle", "crop", "aspect", "persp_v", "persp_h", "local")
 
 # where each photo's settings come from
 OWN_ELSE_CURRENT = "own_else_current"   # its own saved settings, otherwise the current Develop settings
@@ -112,30 +113,40 @@ def develop_one(src, settings, out, hotpixel_map=None, dt=None, stop=None):
     params = C.merge_params(copy.deepcopy(settings.get("params") or {}))
     raw_wb = core.RAW_WB_CHOICES.get(settings.get("raw_wb"), "as-shot")
     use_dt = (RAW_ENGINES.get(settings.get("engine"), "unveil") == "darktable" and H.is_raw(src) and dt is not None)
+    headroom = C.RAW_HEADROOM if H.is_raw(src) else 1.0
     if use_dt:
         hl = DT.HIGHLIGHT_MODES.get(settings.get("highlights"), 5)
-        img, _ = dt.develop(src, hotpixel_map, raw_wb, exposure=DT_BASE_EV + float(params.get("exposure", 0)),
-                            highlights=hl)
+        img, _ = dt.develop(src, hotpixel_map, raw_wb, exposure=DT_BASE_EV + float(params.get("exposure", 0))
+                            - math.log2(headroom), highlights=hl)
         params["exposure"] = 0.0                       # Darktable applied it already
     else:
-        img, _ = C.load_photo(src, hotpixel_map, raw_wb=raw_wb)
-    img = prepare(img, params, src)
-    steps = C.build_steps(params, settings.get("steps") or [])
-    h, w = img.shape[:2]
-    s = min(1.0, 900 / max(w, h))
-    analysis = C.to_float(cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA))
-    ctx = C.measure(steps, analysis, w)
-    result = C.render_full(img, steps, ctx)
+        img, _ = C.load_photo(src, hotpixel_map, raw_wb=raw_wb, headroom=headroom)
+    result = render(img, params, settings.get("steps") or [], src, headroom)
     out.parent.mkdir(parents=True, exist_ok=True)
     C.save_result(out, result, src)
     return out
 
 
-def prepare(img, params, src):
-    """Spots, sensor dust (if the dust map is on) and straighten/crop - exactly as Develop."""
+def render(base, params, action_steps, src, headroom=1.0, meta=None, dust=None, progress=None, extras=None):
+    """A developed photo -> the finished full-size photo (float RGB), exactly as Develop:
+    dust, flat field, lens, spots, straighten / tilt / crop, then the recipe with this
+    photo's noise model and the masks placed on it."""
     from . import dustmap as DM
-    dust = DM.spots_for(img, src) if params.get("auto_dust") else []
-    return C.prepare(img, params, dust)
+    from . import lenses as LN
+    meta = meta if meta is not None else LN.meta_for(src)
+    if dust is None:
+        dust = DM.spots_for(base, src) if params.get("auto_dust") else []
+    ex = extras if extras is not None else LN.prepare_extras(params, meta)
+    work = C.prepare(base, params, dust, ex)
+    steps = C.build_steps(params, action_steps, headroom)
+    h, w = work.shape[:2]
+    s = min(1.0, 900 / max(w, h))
+    analysis = C.to_float(cv2.resize(work, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA))
+    ctx = C.measure(steps, analysis, w)
+    if params.get("nr_lum") or params.get("nr_color"):
+        ctx["nlf"] = LN.noise_model(work, meta)
+    ctx.update(C.mask_context(params, base.shape[1], base.shape[0], ex.get("focal35")))
+    return C.render_full(work, steps, ctx, progress=progress)
 
 
 def develop_many(todo, hotpixel_map=None, dt=None, stop=None, progress=None):

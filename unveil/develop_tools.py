@@ -342,3 +342,160 @@ def histogram(img, bins=128):
     lo = float((a <= 0.002).any(1).mean())
     hi = float((a >= 0.998).any(1).mean())
     return h, lo, hi
+
+
+class MaskTool:
+    """Draw and edit the shapes of the selected local adjustment.
+    Gradient: drag from where the effect is full to where it ends.
+    Ellipse: drag from the centre outwards. Then drag the handles: the centre or the
+    middle line moves it, the ends change size / direction, the small inner handle
+    the feather. Right-click a shape's handle to delete the shape."""
+    R = 7                                   # handle radius on screen
+
+    def __init__(self, owner):
+        self.owner = owner                  # DevelopTab: mask_shapes(), to_view(), from_view(), shape_* callbacks
+        self.adding = None                  # "gradient" | "ellipse" while drawing a new one
+        self.drag = None                    # (shape index, handle name, start view shape)
+        self.new = None                     # the shape being drawn (view coords)
+        self.cursor = None
+
+    # --- view shapes: canvas pixels
+    def _views(self):
+        return [(i, self.owner.shape_to_view(s)) for i, s in enumerate(self.owner.mask_shapes())]
+
+    def _handles(self, v):
+        if v["type"] == "gradient":
+            mx, my = (v["x1"] + v["x2"]) / 2, (v["y1"] + v["y2"]) / 2
+            return {"p1": (v["x1"], v["y1"]), "p2": (v["x2"], v["y2"]), "mid": (mx, my)}
+        a = math.radians(v.get("angle", 0))
+        ca, sa = math.cos(a), math.sin(a)
+        fe = 1 - v.get("feather", 0.3)
+        return {"c": (v["x"], v["y"]), "rx": (v["x"] + ca * v["rx"], v["y"] + sa * v["rx"]),
+                "ry": (v["x"] - sa * v["ry"], v["y"] + ca * v["ry"]),
+                "fe": (v["x"] + ca * v["rx"] * fe, v["y"] + sa * v["rx"] * fe)}
+
+    def _hit(self, ix, iy):
+        z = max(self.owner.canvas.zoom, 1e-6)
+        best = None
+        for i, v in self._views():
+            for name, (hx, hy) in self._handles(v).items():
+                d = math.hypot(ix - hx, iy - hy) * z
+                if d <= self.R + 3 and (best is None or d < best[0]):
+                    best = (d, i, name, v)
+        return best
+
+    def press(self, ix, iy, e):
+        if e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
+            return False
+        if e.button() == Qt.RightButton:
+            h = self._hit(ix, iy)
+            if h:
+                self.owner.shape_delete(h[1])
+            return True
+        if e.button() != Qt.LeftButton:
+            return False
+        if self.adding:
+            if self.adding == "gradient":
+                self.new = {"type": "gradient", "x1": ix, "y1": iy, "x2": ix, "y2": iy + 1}
+            else:
+                self.new = {"type": "ellipse", "x": ix, "y": iy, "rx": 1.0, "ry": 1.0, "angle": 0.0, "feather": 0.3}
+            return True
+        h = self._hit(ix, iy)
+        if h:
+            _, i, name, v = h
+            self.drag = (i, name, dict(v), ix, iy)
+            return True
+        return False                         # elsewhere: pan as usual
+
+    def move(self, ix, iy, e):
+        if self.new is not None:
+            n = self.new
+            if n["type"] == "gradient":
+                n["x2"], n["y2"] = ix, iy
+            else:
+                r = max(2.0, math.hypot(ix - n["x"], iy - n["y"]))
+                n["rx"] = n["ry"] = r
+            return
+        if self.drag:
+            i, name, v0, sx, sy = self.drag
+            v = dict(v0)
+            dx, dy = ix - sx, iy - sy
+            if v["type"] == "gradient":
+                if name in ("p1", "mid"):
+                    v["x1"], v["y1"] = v0["x1"] + dx, v0["y1"] + dy
+                if name in ("p2", "mid"):
+                    v["x2"], v["y2"] = v0["x2"] + dx, v0["y2"] + dy
+            else:
+                if name == "c":
+                    v["x"], v["y"] = v0["x"] + dx, v0["y"] + dy
+                elif name == "rx":
+                    v["rx"] = max(2.0, math.hypot(ix - v0["x"], iy - v0["y"]))
+                    v["angle"] = math.degrees(math.atan2(iy - v0["y"], ix - v0["x"]))
+                elif name == "ry":
+                    v["ry"] = max(2.0, math.hypot(ix - v0["x"], iy - v0["y"]))
+                elif name == "fe":
+                    d = math.hypot(ix - v0["x"], iy - v0["y"])
+                    v["feather"] = min(0.99, max(0.0, 1 - d / max(v0["rx"], 1e-6)))
+            self.owner.shape_preview(i, v)
+
+    def release(self, ix, iy, e):
+        if self.new is not None:
+            n, self.new = self.new, None
+            ok = (math.hypot(n["x2"] - n["x1"], n["y2"] - n["y1"]) > 3) if n["type"] == "gradient" else n["rx"] > 3
+            if ok:
+                self.owner.shape_added(n)
+            self.adding = None
+            return
+        if self.drag:
+            i = self.drag[0]
+            self.drag = None
+            self.owner.shape_commit(i)
+
+    def hover(self, ix, iy):
+        self.cursor = None if ix is None else (ix, iy)
+
+    def key(self, e):
+        return False
+
+    def paint(self, p, canvas):
+        views = self._views()
+        if self.new is not None:
+            views.append((-1, self.new))
+        sel_color = COLORS.get("accent", "#4da3ff")
+        for i, v in views:
+            pv = self.owner.preview_shape(i) if i >= 0 else None
+            v = pv or v
+            if v["type"] == "gradient":
+                x1, y1 = canvas.to_screen(v["x1"], v["y1"])
+                x2, y2 = canvas.to_screen(v["x2"], v["y2"])
+                dx, dy = x2 - x1, y2 - y1
+                L = math.hypot(dx, dy) or 1.0
+                nx, ny = -dy / L * 2000, dx / L * 2000            # long lines across the photo
+                for (ax, ay), style in (((x1, y1), Qt.SolidLine), ((x2, y2), Qt.DashLine),
+                                        (((x1 + x2) / 2, (y1 + y2) / 2), Qt.DotLine)):
+                    p.setPen(_pen("#000000", 3, style))
+                    p.drawLine(QtCore.QPointF(ax - nx, ay - ny), QtCore.QPointF(ax + nx, ay + ny))
+                    p.setPen(_pen("#ffffff", 1.4, style))
+                    p.drawLine(QtCore.QPointF(ax - nx, ay - ny), QtCore.QPointF(ax + nx, ay + ny))
+            else:
+                cx, cy = canvas.to_screen(v["x"], v["y"])
+                z = canvas.zoom
+                for k, style in ((1.0, Qt.SolidLine), (1 - v.get("feather", 0.3), Qt.DashLine)):
+                    if k <= 0.01:
+                        continue
+                    p.save()
+                    p.translate(cx, cy)
+                    p.rotate(v.get("angle", 0))
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(_pen("#000000", 3, style))
+                    p.drawEllipse(QtCore.QPointF(0, 0), v["rx"] * z * k, v["ry"] * z * k)
+                    p.setPen(_pen("#ffffff", 1.4, style))
+                    p.drawEllipse(QtCore.QPointF(0, 0), v["rx"] * z * k, v["ry"] * z * k)
+                    p.restore()
+            if i >= 0:
+                for name, (hx, hy) in self._handles(v).items():
+                    X, Y = canvas.to_screen(hx, hy)
+                    p.setPen(_pen("#000000", 1.5))
+                    p.setBrush(QtGui.QColor(sel_color if name in ("c", "mid") else "#ffffff"))
+                    r = self.R - (2 if name == "fe" else 0)
+                    p.drawEllipse(QtCore.QPointF(X, Y), r, r)

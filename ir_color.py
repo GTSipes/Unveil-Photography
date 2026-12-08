@@ -54,10 +54,15 @@ def luma(img):
 IMAGE_EXTS = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
-def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot"):
+RAW_HEADROOM = 4.0          # Develop renders RAW photos 2 stops darker, so nothing above white is lost
+
+
+def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot", headroom=1.0):
     """Load a photo for colour work. Returns (image as uint16 or uint8 RGB, info).
-    RAW files (NEF/DNG...) are cleaned with the hot-pixel map first and rendered
-    at 16 bits, exactly as the Clean tab's TIFF output."""
+    RAW files (NEF/DNG/CR3...) are cleaned with the hot-pixel map first and rendered
+    at 16 bits, exactly as the Clean tab's TIFF output - or, with headroom > 1, that
+    many times darker so colours white balance pushes above white survive for the
+    tone curve (info["headroom"]; build_steps brings the brightness back)."""
     path = Path(path)
     import ir_hotpixel_fix as H
     info = {"path": str(path), "name": path.name}
@@ -78,7 +83,8 @@ def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot"):
                 H.clamp_impulses(fr.mosaic)
                 info["repaired"] = int(mask.sum())
             wb = H.resolve_wb(fr.raw, H.parse_raw_wb(raw_wb))
-            out = H.render_bayer(fr.raw, 16, wb=wb)
+            out = H.render_bayer(fr.raw, 16, wb=wb, headroom=headroom)
+            info["headroom"] = float(headroom)
             if wb is not None:
                 info["raw_wb"] = [round(float(x), 3) for x in wb]
         finally:
@@ -402,9 +408,13 @@ def op_exposure(img, ev=0.0, offset=0.0, gamma=1.0):
     return _clip(out.astype(np.float32))
 
 
-def op_white_balance(img, gains=(1, 1, 1), ev=0.0):
+def op_white_balance(img, gains=(1, 1, 1), ev=0.0, exact=False):
     """Gains/exposure act on light (linear) values; for a 2.2 power curve that
-    is the same as multiplying the encoded values by gain^(1/2.2)."""
+    is the same as multiplying the encoded values by gain^(1/2.2). exact: through
+    the real BT.709 curve (needed for big changes, e.g. undoing RAW headroom)."""
+    if exact:
+        g = np.array(gains, np.float32) * np.float32(2.0 ** float(ev))
+        return to_gamma(np.clip(to_linear(np.clip(img, 0, 1)) * g, 0, 1)).astype(np.float32)
     g = (np.array(gains, np.float32) * (2.0 ** float(ev))) ** (1 / 2.2)
     if np.allclose(g, 1):
         return img
@@ -579,7 +589,16 @@ def default_params():
         "clarity": 0, "texture": 0, "dehaze": 0,
         # retouch and geometry (applied to the photo before the recipe; see prepare())
         "spots": [], "spots_ref": None, "auto_dust": False,
-        "angle": 0.0, "crop": None, "aspect": "Original",
+        "angle": 0.0, "crop": None, "aspect": "Original", "persp_v": 0.0, "persp_h": 0.0,
+        # tone (ir_tone): curve clip / sigmoid / soft; white point in EV above white;
+        # tone equalizer: EV per zone (ir_tone.TEQ_ZONES)
+        "tone_curve": "clip", "tm_contrast": 1.0, "tm_white": 1.0, "tm_preserve": 100,
+        "teq": [0.0] * 7, "teq_smooth": 50, "teq_detail": 50,
+        # local adjustments: [{name, on, shapes, range, invert, opacity, mask_blur, exposure, ...}]
+        "local": [],
+        # lens (ir_lens): lensfun profile and / or a flat field
+        "lens_on": False, "lens_name": "", "lens_dist": True, "lens_tca": False, "lens_vig": True,
+        "flat": "", "flat_strength": 100,
     }
 
 
@@ -604,16 +623,29 @@ def wb_gains(p):
     return g
 
 
-def build_steps(params, action_steps=()):
-    """The full recipe: white balance/exposure, imported action steps, then the
-    sliders. Each step: {"op": name, ...settings, "blend", "opacity", "enabled"}."""
+def build_steps(params, action_steps=(), headroom=1.0):
+    """The full recipe: noise reduction, white balance/exposure (+ tone equalizer and
+    tone curve), imported action steps, then the sliders. Each step: {"op": name,
+    ...settings, "blend", "opacity", "enabled"}. headroom: how far above white the
+    photo's values reach (RAW photos are developed with room above white, values / headroom)."""
     p = merge_params(params)
     steps = []
-    g = wb_gains(p)
-    if not np.allclose(g, 1) or p["exposure"]:
-        steps.append({"op": "white_balance", "gains": g.tolist(), "ev": p["exposure"]})
     if p["nr_lum"] or p["nr_color"]:
         steps.append({"op": "noise_reduction", "luminance": p["nr_lum"], "color": p["nr_color"]})
+    g = wb_gains(p)
+    hr = math.log2(max(float(headroom or 1.0), 1.0))
+    teq = [float(x) for x in (p.get("teq") or [])][:7]
+    if p.get("tone_curve", "clip") != "clip" or any(abs(x) > 1e-4 for x in teq):
+        steps.append({"op": "scene", "gains": g.tolist(), "ev": float(p["exposure"]) + hr,
+                      "curve": p.get("tone_curve", "clip"), "contrast": float(p.get("tm_contrast", 1.0)),
+                      "white": float(2.0 ** float(p.get("tm_white", 1.0))), "preserve": float(p.get("tm_preserve", 100)),
+                      "zones": teq if any(abs(x) > 1e-4 for x in teq) else None,
+                      "smoothing": float(p.get("teq_smooth", 50)), "detail": float(p.get("teq_detail", 50))})
+    elif not np.allclose(g, 1) or p["exposure"] or hr:
+        st = {"op": "white_balance", "gains": g.tolist(), "ev": float(p["exposure"]) + hr}
+        if hr:
+            st["exact"] = True
+        steps.append(st)
     if p["dehaze"]:
         steps.append({"op": "dehaze", "amount": p["dehaze"]})
     late = []                       # steps that run after the colour sliders (see lift_to_params)
@@ -641,6 +673,9 @@ def build_steps(params, action_steps=()):
         steps.append({"op": "brightness_contrast", "brightness": p["brightness"], "contrast": p["contrast"]})
     if p["clarity"] or p["texture"]:
         steps.append({"op": "local_contrast", "clarity": p["clarity"], "texture": p["texture"]})
+    loc = [a for a in (p.get("local") or []) if a.get("on", True)]
+    if loc:
+        steps.append({"op": "local", "adjustments": loc})
     if p["glow"]:
         steps.append({"op": "glow", "amount": p["glow"], "radius": p["glow_radius"]})
     if p["sharpen"]:
@@ -810,6 +845,13 @@ def step_margin(steps, full_width, scale):
     for s in steps:                    # each blur-based step needs the context of the ones before it too
         if s.get("op") == "glow":
             m += int(3 * float(s.get("radius", 0.6)) / 100 * full_width * scale) + 2
+        elif s.get("op") == "scene":
+            if s.get("zones"):
+                import ir_tone as T
+                m += T.teq_margin(full_width, scale, float(s.get("smoothing", 50)))
+        elif s.get("op") == "local":
+            import ir_tone as T
+            m += T.local_margin(s.get("adjustments"), full_width, scale)
         else:
             m += R.detail_margin(s, full_width, scale)
     return m
@@ -818,7 +860,7 @@ def step_margin(steps, full_width, scale):
 def run_step(img, s, ctx, i):
     op = s.get("op")
     if op == "white_balance":
-        out = op_white_balance(img, s.get("gains", (1, 1, 1)), s.get("ev", 0))
+        out = op_white_balance(img, s.get("gains", (1, 1, 1)), s.get("ev", 0), bool(s.get("exact")))
     elif op == "mixer":
         out = op_mixer(img, s.get("rows"), s.get("const", (0, 0, 0)), s.get("mono", False),
                        s.get("gray", (40, 40, 20)), s.get("gray_const", 0), s.get("amount", 100))
@@ -863,11 +905,25 @@ def run_step(img, s, ctx, i):
     elif op == "glow":
         r = float(s.get("radius", 0.6)) / 100 * ctx.get("full_width", img.shape[1]) * ctx.get("scale", 1.0)
         out = op_glow(img, s.get("amount", 0), r)
+    elif op == "scene":
+        import ir_tone as T
+        out = T.op_scene(img, s.get("gains", (1, 1, 1)), s.get("ev", 0), s.get("curve", "clip"),
+                         s.get("contrast", 1.0), s.get("white", 2.0), s.get("preserve", 100), s.get("zones"),
+                         s.get("smoothing", 50), s.get("detail", 50), ctx.get("full_width", img.shape[1]),
+                         ctx.get("scale", 1.0))
+    elif op == "local":
+        import ir_tone as T
+        import ir_retouch as R
+        stats = ctx.setdefault("stats", {})
+        if ctx.get("measure") or i not in stats:
+            need = any(a.get("dehaze") for a in s.get("adjustments") or [])
+            stats[i] = R.dehaze_stats(img) if need else [0.8, 0.8, 0.8]
+        out = T.op_local(img, s.get("adjustments"), dict(ctx, airlight=stats[i]))
     elif op in ("noise_reduction", "sharpen", "local_contrast", "dehaze"):
         import ir_retouch as R
         sc, fw = ctx.get("scale", 1.0), ctx.get("full_width", img.shape[1])
         if op == "noise_reduction":
-            out = R.op_noise_reduction(img, s.get("luminance", 0), s.get("color", 0), sc)
+            out = R.op_noise_reduction(img, s.get("luminance", 0), s.get("color", 0), sc, ctx.get("nlf"))
         elif op == "sharpen":
             out = R.op_sharpen(img, s.get("amount", 0), s.get("radius", 1.0), s.get("masking", 0), sc)
         elif op == "local_contrast":
@@ -945,7 +1001,7 @@ def measure(steps, analysis_img, full_width):
     return ctx
 
 
-AUTO_OPS = ("auto_levels", "eir", "dehaze")      # steps whose values are measured on the whole photo
+AUTO_OPS = ("auto_levels", "eir", "dehaze", "local")      # steps whose values are measured on the whole photo
 RENDER_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))   # strips coloured at once (memory: ~0.5 GB each)
 
 
@@ -961,7 +1017,7 @@ def render_full(src_u, steps, ctx, rows=640, progress=None, workers=None):
     def strip(band):
         y0, y1 = band
         a, b = max(0, y0 - margin), min(h, y1 + margin)
-        part = run_steps(to_float(src_u[a:b]), steps, c)
+        part = run_steps(to_float(src_u[a:b]), steps, dict(c, origin=(0, a)))
         out[y0:y1] = part[y0 - a:y0 - a + (y1 - y0)]
         return y1
 
@@ -1676,20 +1732,49 @@ def load_look(path):
 
 
 # ============================================================ retouch + geometry
-def prepare(img, params, dust_spots=()):
-    """The photo the recipe works on: spots and dust removed, then straightened
-    and cropped (ir_retouch). Manual spots and the crop are left out on a photo
-    the other way round or another shape than the one they were made on
-    (e.g. settings pasted from a landscape photo onto a portrait one)."""
+def prepare(img, params, dust_spots=(), pre=None):
+    """The photo the recipe works on, in this order (as darktable): sensor dust removed
+    (dust map, sensor positions), flat field / lens vignetting, lens distortion and
+    colour fringing, spots, then straightened, tilted and cropped (ir_retouch / ir_lens).
+    pre: {"lens": ir_lens.Correction or None, "flat": flat-field map or None,
+    "focal35": 35 mm equivalent focal length}. Manual spots, masks and the crop are
+    left out on a photo the other way round or another shape than the one they were
+    made on (e.g. settings pasted from a landscape photo onto a portrait one)."""
     import ir_retouch as R
     p = merge_params(params)
+    pre = pre or {}
     h, w = img.shape[:2]
     ref = p.get("spots_ref") or (w, h)
     same_shape = R.place(0, 0, ref, w, h) is not None
     spots = p.get("spots") if same_shape else []
     out = img
-    if spots or dust_spots:
-        out = R.apply_spots(out, spots, ref, dust_spots)
+    if dust_spots:
+        out = R.apply_spots(out, [], ref, dust_spots)
+    if pre.get("flat") is not None:
+        import ir_lens as L
+        out = L.apply_flat(out, pre["flat"], float(p.get("flat_strength", 100)) / 100)
+    if pre.get("lens") is not None:
+        out = pre["lens"].apply(out)
+    if spots:
+        out = R.apply_spots(out, spots, ref, ())
     if same_shape:
-        out = R.apply_geometry(out, p.get("angle", 0.0), p.get("crop"))
+        out = R.apply_geometry(out, p.get("angle", 0.0), p.get("crop"), persp_of(p, pre.get("focal35")))
+    return out
+
+
+def persp_of(p, focal35=None):
+    pv, ph = float(p.get("persp_v", 0) or 0), float(p.get("persp_h", 0) or 0)
+    return (pv, ph, focal35) if (abs(pv) > 1e-4 or abs(ph) > 1e-4) else None
+
+
+def mask_context(params, base_w, base_h, focal35=None):
+    """What local-adjustment masks need to find photo positions on the prepared photo."""
+    import ir_retouch as R
+    p = merge_params(params)
+    ref = p.get("spots_ref") or (base_w, base_h)
+    out = {"base_wh": (base_w, base_h), "ref": ref, "geom_inv": None}
+    if R.place(0, 0, ref, base_w, base_h) is not None and not R.is_identity(
+            base_w, base_h, p.get("angle", 0), p.get("crop"), persp_of(p, focal35)):
+        M, _, _ = R.geometry(base_w, base_h, float(p.get("angle", 0) or 0), p.get("crop"), persp_of(p, focal35))
+        out["geom_inv"] = np.linalg.inv(M).tolist()
     return out

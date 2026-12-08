@@ -413,72 +413,129 @@ def inscribed_scale(w, h, angle):
     return min(1.0, w / (w * c + h * s), h / (w * s + h * c))
 
 
-def auto_crop(w, h, angle, aspect=None):
+def focal_px(w, h, focal35=None):
+    """Focal length in pixels from the 35 mm equivalent (28 mm if unknown)."""
+    f35 = float(focal35) if focal35 else 28.0
+    return f35 / 43.2666 * math.hypot(w, h)
+
+
+def _persp_matrix(w, h, persp):
+    """3x3 matrix for tilting the photo: persp = (vertical deg, horizontal deg, focal35)."""
+    if not persp:
+        return np.eye(3)
+    pv, ph = float(persp[0] or 0), float(persp[1] or 0)
+    if abs(pv) < 1e-4 and abs(ph) < 1e-4:
+        return np.eye(3)
+    f = focal_px(w, h, persp[2] if len(persp) > 2 else None)
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    K = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1]], np.float64)
+    a, b = math.radians(pv), math.radians(ph)
+    Rx = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+    Ry = np.array([[math.cos(b), 0, math.sin(b)], [0, 1, 0], [-math.sin(b), 0, math.cos(b)]])
+    P = K @ Rx @ Ry @ np.linalg.inv(K)
+    c = P @ np.array([cx, cy, 1.0])
+    T = np.array([[1, 0, cx - c[0] / c[2]], [0, 1, cy - c[1] / c[2]], [0, 0, 1]])      # keep the centre
+    return T @ P
+
+
+def _frame_matrix(w, h, angle=0.0, persp=None):
+    """Photo -> turned / tilted frame (same w x h), before cropping."""
+    R2 = cv2.getRotationMatrix2D(((w - 1) / 2.0, (h - 1) / 2.0), -float(angle or 0), 1.0)
+    Rm = np.vstack([R2, [0, 0, 1]])
+    return Rm @ _persp_matrix(w, h, persp)
+
+
+def _has_persp(persp):
+    return bool(persp) and (abs(float(persp[0] or 0)) > 1e-4 or abs(float(persp[1] or 0)) > 1e-4)
+
+
+def auto_crop(w, h, angle, aspect=None, persp=None):
     """The largest centred crop (fractions x0, y0, x1, y1) of the given aspect
-    (w/h; None = the photo's own) that has no empty corners after turning."""
+    (w/h; None = the photo's own) that has no empty corners after turning / tilting."""
     aspect = aspect or (w / h)
     if aspect >= w / h:
         cw, ch = w, w / aspect
     else:
         cw, ch = h * aspect, h
-    k = 1.0
-    t = math.radians(abs(angle))
-    c, s = math.cos(t), math.sin(t)
-    k = min(1.0, w / (cw * c + ch * s), h / (cw * s + ch * c))
-    cw, ch = cw * k, ch * k
-    return [(w - cw) / 2 / w, (h - ch) / 2 / h, (w + cw) / 2 / w, (h + ch) / 2 / h]
+    if not _has_persp(persp):
+        t = math.radians(abs(angle))
+        c, s = math.cos(t), math.sin(t)
+        k = min(1.0, w / (cw * c + ch * s), h / (cw * s + ch * c))
+        cw, ch = cw * k, ch * k
+        return [(w - cw) / 2 / w, (h - ch) / 2 / h, (w + cw) / 2 / w, (h + ch) / 2 / h]
+    lo, hi = 0.02, 1.0
+    for _ in range(30):
+        k = (lo + hi) / 2
+        c = [(w - cw * k) / 2 / w, (h - ch * k) / 2 / h, (w + cw * k) / 2 / w, (h + ch * k) / 2 / h]
+        if crop_inside(w, h, angle, c, persp=persp):
+            lo = k
+        else:
+            hi = k
+    k = lo
+    return [(w - cw * k) / 2 / w, (h - ch * k) / 2 / h, (w + cw * k) / 2 / w, (h + ch * k) / 2 / h]
 
 
-def geometry(w, h, angle=0.0, crop=None):
-    """The transform from the photo to the straightened, cropped result:
-    (2x3 matrix photo pixels -> result pixels, result width, result height).
-    crop: fractions (x0, y0, x1, y1) of the turned w x h frame, or None (no crop,
-    or with an angle: the largest crop without empty corners)."""
+def geometry(w, h, angle=0.0, crop=None, persp=None):
+    """The transform from the photo to the straightened, tilted and cropped result:
+    (3x3 matrix photo pixels -> result pixels, result width, result height).
+    crop: fractions (x0, y0, x1, y1) of the turned w x h frame, or None (no crop, or
+    when turned / tilted: the largest crop without empty corners).
+    persp: (vertical tilt, horizontal tilt in degrees, 35 mm equivalent focal length)."""
+    turned = abs(float(angle or 0)) > 1e-3 or _has_persp(persp)
     if crop is None:
-        crop = auto_crop(w, h, angle) if abs(angle) > 1e-3 else [0, 0, 1, 1]
+        crop = auto_crop(w, h, angle, persp=persp) if turned else [0, 0, 1, 1]
     x0, y0, x1, y1 = [float(v) for v in crop]
     x0, x1 = sorted((min(max(x0, 0), 1), min(max(x1, 0), 1)))
     y0, y1 = sorted((min(max(y0, 0), 1), min(max(y1, 0), 1)))
     ow, oh = max(1, int(round((x1 - x0) * w))), max(1, int(round((y1 - y0) * h)))
-    M = cv2.getRotationMatrix2D(((w - 1) / 2.0, (h - 1) / 2.0), -float(angle), 1.0)
-    M[0, 2] -= x0 * w
-    M[1, 2] -= y0 * h
+    M = _frame_matrix(w, h, angle, persp)
+    M = np.array([[1, 0, -x0 * w], [0, 1, -y0 * h], [0, 0, 1]], np.float64) @ M
     return M, ow, oh
 
 
-def is_identity(w, h, angle, crop):
-    return abs(float(angle or 0)) < 1e-3 and (not crop or [round(float(v), 6) for v in crop] == [0, 0, 1, 1])
+def is_identity(w, h, angle, crop, persp=None):
+    return (abs(float(angle or 0)) < 1e-3 and not _has_persp(persp) and
+            (not crop or [round(float(v), 6) for v in crop] == [0, 0, 1, 1]))
 
 
-def apply_geometry(img, angle=0.0, crop=None):
+def apply_geometry(img, angle=0.0, crop=None, persp=None):
     h, w = img.shape[:2]
-    if is_identity(w, h, angle, crop):
+    if is_identity(w, h, angle, crop, persp):
         return img
-    M, ow, oh = geometry(w, h, angle, crop)
-    if abs(float(angle)) < 1e-3:                       # crop only: exact pixels
+    M, ow, oh = geometry(w, h, angle, crop, persp)
+    if abs(float(angle or 0)) < 1e-3 and not _has_persp(persp):          # crop only: exact pixels
         x0, y0 = int(round(-M[0, 2])), int(round(-M[1, 2]))
         return np.ascontiguousarray(img[y0:y0 + oh, x0:x0 + ow])
-    return cv2.warpAffine(img, M, (ow, oh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    if not _has_persp(persp):
+        return cv2.warpAffine(img, M[:2], (ow, oh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.warpPerspective(img, M, (ow, oh), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
 def map_points(M, pts, inverse=False):
-    """Photo <-> result positions for the matrix from geometry()."""
-    A = cv2.invertAffineTransform(M) if inverse else M
+    """Photo <-> result positions for the matrix from geometry() (3x3, or an older 2x3)."""
+    M = np.asarray(M, np.float64)
+    if M.shape == (2, 3):
+        M = np.vstack([M, [0, 0, 1]])
+    A = np.linalg.inv(M) if inverse else M
     p = np.asarray(pts, np.float64).reshape(-1, 2)
-    return p @ A[:, :2].T + A[:, 2]
+    q = p @ A[:2, :2].T + A[:2, 2]
+    d = p @ A[2, :2] + A[2, 2]
+    return q / d[:, None]
 
 
-def crop_inside(w, h, angle, crop, tol=0.5):
-    """Whether the crop's corners are all inside the turned photo."""
-    M, ow, oh = geometry(w, h, angle, crop)
-    corners = map_points(M, [(0, 0), (ow - 1, 0), (0, oh - 1), (ow - 1, oh - 1)], inverse=True)
+def crop_inside(w, h, angle, crop, tol=0.5, persp=None):
+    """Whether the crop's corners (and edge midpoints) are all inside the turned photo."""
+    M, ow, oh = geometry(w, h, angle, crop, persp)
+    pts = [(0, 0), (ow - 1, 0), (0, oh - 1), (ow - 1, oh - 1),
+           ((ow - 1) / 2, 0), ((ow - 1) / 2, oh - 1), (0, (oh - 1) / 2), (ow - 1, (oh - 1) / 2)]
+    corners = map_points(M, pts, inverse=True)
     return bool(np.all(corners >= -tol) and np.all(corners[:, 0] <= w - 1 + tol) and
                 np.all(corners[:, 1] <= h - 1 + tol))
 
 
-def fit_crop(w, h, angle, crop):
+def fit_crop(w, h, angle, crop, persp=None):
     """Shrink a crop towards its centre until it has no empty corners."""
-    if crop_inside(w, h, angle, crop):
+    if crop_inside(w, h, angle, crop, persp=persp):
         return list(crop)
     x0, y0, x1, y1 = crop
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
@@ -486,15 +543,79 @@ def fit_crop(w, h, angle, crop):
     for _ in range(30):
         k = (lo + hi) / 2
         c = [cx + (x0 - cx) * k, cy + (y0 - cy) * k, cx + (x1 - cx) * k, cy + (y1 - cy) * k]
-        if crop_inside(w, h, angle, c):
+        if crop_inside(w, h, angle, c, persp=persp):
             lo = k
         else:
             hi = k
     k = lo
     c = [cx + (x0 - cx) * k, cy + (y0 - cy) * k, cx + (x1 - cx) * k, cy + (y1 - cy) * k]
     if k < 0.05:                                          # centre itself outside: fall back
-        return auto_crop(w, h, angle, (x1 - x0) * w / max((y1 - y0) * h, 1e-6))
+        return auto_crop(w, h, angle, (x1 - x0) * w / max((y1 - y0) * h, 1e-6), persp)
     return c
+
+
+def _segments(img, max_dim=1200):
+    """Long straight edges in the photo: [(x1, y1, x2, y2)] in photo pixels."""
+    f = _f32(img)
+    h, w = f.shape[:2]
+    s = min(1.0, max_dim / max(h, w))
+    g = cv2.resize(f.mean(2), (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+    g8 = (np.clip(g, 0, 1) * 255).astype(np.uint8)
+    g8 = cv2.GaussianBlur(g8, (0, 0), 1.2)
+    v = float(np.median(g8))
+    edges = cv2.Canny(g8, max(10, int(0.5 * v)), max(30, int(1.2 * v)))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 720, threshold=50, minLineLength=int(0.08 * max(g.shape)),
+                            maxLineGap=6)
+    if lines is None:
+        return np.zeros((0, 4))
+    return np.asarray(lines, np.float64).reshape(-1, 4) / s
+
+
+def auto_perspective(img, mode="vertical", focal35=None, max_tilt=25.0):
+    """Tilt (vertical, horizontal) and turn (degrees) that make upright lines upright
+    (mode 'vertical') and also level lines level (mode 'full'). None if the photo has
+    too few straight lines. Returns (angle, vertical, horizontal)."""
+    h, w = img.shape[:2]
+    seg = _segments(img)
+    if len(seg) < 2:
+        return None
+    dx, dy = seg[:, 2] - seg[:, 0], seg[:, 3] - seg[:, 1]
+    L = np.hypot(dx, dy)
+    ang = np.degrees(np.arctan2(dy, dx)) % 180
+    vert = np.abs(ang - 90) < 30
+    horiz = (ang < 20) | (ang > 160)
+    if vert.sum() < 2 and mode == "vertical":
+        return None
+
+    def cost(a, pv, ph):
+        M = _frame_matrix(w, h, a, (pv, ph, focal35))
+        p = map_points(M, seg[:, :2])
+        q = map_points(M, seg[:, 2:])
+        d = q - p
+        an = np.degrees(np.arctan2(d[:, 1], d[:, 0])) % 180
+        e = 0.0
+        if vert.any():
+            e += float(np.sum(L[vert] * np.minimum(np.abs(an[vert] - 90), 10) ** 2))
+        if mode == "full" and horiz.any():
+            dv = np.minimum(np.abs(an[horiz]), np.abs(180 - an[horiz]))
+            e += float(np.sum(L[horiz] * np.minimum(dv, 10) ** 2))
+        return e
+
+    best = (cost(0, 0, 0), 0.0, 0.0, 0.0)
+    for step in (4.0, 1.0, 0.25, 0.06):
+        _, a0, v0, h0 = best
+        rng_h = (-2, -1, 0, 1, 2) if mode == "full" else (0,)
+        for da in (-2, -1, 0, 1, 2):
+            for dv in (-3, -2, -1, 0, 1, 2, 3):
+                for dh in rng_h:
+                    a, pv, ph = a0 + da * step / 2, v0 + dv * step, h0 + dh * step
+                    if abs(pv) > max_tilt or abs(ph) > max_tilt or abs(a) > 15:
+                        continue
+                    c = cost(a, pv, ph)
+                    if c < best[0]:
+                        best = (c, a, pv, ph)
+    _, a, pv, ph = best
+    return round(a, 2), round(pv, 2), round(ph, 2)
 
 
 def auto_straighten(img, max_angle=12.0):
@@ -542,33 +663,74 @@ def _delta_lum(img, new_y, y):
     return np.clip(img + (new_y - y)[..., None], 0, 1).astype(np.float32)
 
 
-def op_noise_reduction(img, luminance=0.0, color=0.0, scale=1.0):
-    """Brightness noise: soften the finest detail bands where they are no
-    stronger than noise. Colour noise: smooth the colour, guided by the edges
-    of the brightness. Amounts 0..100. Radii are full-size pixels x scale, so
-    the preview zoomed out shows what's left at that size."""
+_BAND_GAIN = {}
+
+
+def _band_gains(sigmas):
+    """How much of pure noise (std 1) each detail band of op_noise_reduction holds."""
+    key = tuple(round(x, 3) for x in sigmas)
+    if key not in _BAND_GAIN:
+        rng = np.random.default_rng(1)
+        z = rng.normal(0, 1, (256, 256)).astype(np.float32)
+        prev, out = z, []
+        for sg in sigmas:
+            g = cv2.GaussianBlur(z, (0, 0), sg, borderType=cv2.BORDER_REFLECT)
+            out.append(float((prev - g)[16:-16, 16:-16].std()))
+            prev = g
+        _BAND_GAIN[key] = out
+    return _BAND_GAIN[key]
+
+
+def op_noise_reduction(img, luminance=0.0, color=0.0, scale=1.0, model=None):
+    """Brightness noise: soften the finest detail bands where they are no stronger
+    than noise. Colour noise: smooth the colour, guided by the edges of the
+    brightness. Amounts 0..100. With a noise model (ir_noise: measured on this photo,
+    shaped by the camera's profile) the strength follows how noisy each brightness
+    level really is - 50 = about the noise level; without one, fixed thresholds.
+    Radii are full-size pixels x scale (zoomed out, the preview shows what's left
+    at that size)."""
     if luminance <= 0 and color <= 0:
         return img
     ycc = cv2.cvtColor(np.clip(img, 0, 1).astype(np.float32), cv2.COLOR_RGB2YCrCb)
     y = np.ascontiguousarray(ycc[..., 0])
+    sig_y = sig_c = None
+    if model:
+        import ir_noise as N
+        tab = N.sigma_table(model)                                # (3, 256) per channel, gamma units
+        wy = np.array([0.299, 0.587, 0.114], np.float32)
+        ty = np.sqrt(np.sum((wy[:, None] * tab) ** 2, 0))         # luma noise by brightness
+        # colour (Cr, Cb) noise: the same channels mixed with the YCrCb weights
+        wcr = np.array([0.5, -0.4187, -0.0813], np.float32)
+        wcb = np.array([-0.1687, -0.3313, 0.5], np.float32)
+        tc = 0.5 * (np.sqrt(np.sum((wcr[:, None] * tab) ** 2, 0)) + np.sqrt(np.sum((wcb[:, None] * tab) ** 2, 0)))
+        idx = np.clip(y * 255 + 0.5, 0, 255).astype(np.int32)
+        down = min(1.0, float(scale))                              # zoomed out: averaged pixels, less noise
+        sig_y = ty[idx] * down
+        sig_c = float(np.median(tc)) * down
     if luminance > 0:
-        T = 0.045 * (luminance / 100.0) ** 1.3
+        sigmas = [(2.0 ** k) * 0.7 * scale for k in range(5)]
+        use = [sg for sg in sigmas if sg >= 0.35]
+        gains = _band_gains(use) if sig_y is not None else None
         prev = y
         out = np.zeros_like(y)
-        for k in range(5):
-            sig = (2.0 ** k) * 0.7 * scale
-            if sig < 0.35:
+        n = 0
+        for k, sg in enumerate(sigmas):
+            if sg < 0.35:
                 continue
-            g = cv2.GaussianBlur(y, (0, 0), sig)
+            g = cv2.GaussianBlur(y, (0, 0), sg)
             band = prev - g
-            t = T * (0.55 ** k)
-            out += band * (band * band / (band * band + t * t))
+            if sig_y is not None:
+                t = (5.0 * luminance / 100.0) * sig_y * gains[n]
+            else:
+                t = 0.045 * (luminance / 100.0) ** 1.3 * (0.55 ** k)
+            out += band * (band * band / (band * band + t * t + 1e-12))
             prev = g
+            n += 1
         y = out + prev
         ycc[..., 0] = y
     if color > 0:
         r = max(1.0, (1.0 + 6.0 * color / 100.0) * scale)
-        eps = 1e-4
+        eps = 1e-4 if sig_c is None else max(1e-6, (3.0 * color / 100.0 * sig_c) ** 2)
         for c in (1, 2):
             ycc[..., c] = guided_filter(y, np.ascontiguousarray(ycc[..., c]), r, eps)
     return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1).astype(np.float32)

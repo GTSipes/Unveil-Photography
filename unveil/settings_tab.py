@@ -109,6 +109,16 @@ class SettingsTab(QtWidgets.QWidget):
         s.row(QtWidgets.QLabel(str(logs)), button("Open", lambda: open_folder(logs)), None, label="Logs")
         s.row(hint("Settings, the cleaning queue, saved looks and the per-camera blur models live here. "
                    "They are shared with the old IR Hotpixel Cleaner window."))
+        prof = core.data_dir() / "lensfun"
+        try:
+            from . import lenses as LN
+            prof_txt = LN.status()
+        except Exception as e:
+            prof_txt = f"camera profiles not available: {e}"
+        self.prof_lbl = hint(prof_txt + ". Lens and noise profiles come from darktable's install; put newer "
+                             "lensfun XML files in the folder on the right to add or update lenses.")
+        s.row(self.prof_lbl, button("Open", lambda: (prof.mkdir(parents=True, exist_ok=True), open_folder(prof))),
+              label="Camera profiles")
         self.test_btn = button("Run self-test", self.run_self_test,
                                "Check that Unveil works on this computer: every engine and tab is tried on "
                                "made-up test pictures (about a minute). Your photos and settings aren't touched.")
