@@ -251,8 +251,8 @@ def export_with_settings(src, settings, out, progress=None, stop=None):
     params = C.merge_params(settings.get("params") or {})
     steps = C.build_steps(params, settings.get("steps") or [])
     meta = info(src)
-    ctx = C.measure(steps, analysis_strip(src), meta["width"])
-    ctx.update(video_context(src, params, meta))
+    vc = video_context(src, params, meta)
+    ctx = C.measure(steps, analysis_strip(src), meta["width"], vc)
     return export(src, out, steps, ctx, progress, stop)
 
 

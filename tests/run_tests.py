@@ -9,6 +9,7 @@ Writes tests/last_results.txt. Exit code 0 = everything passed.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -1052,6 +1053,110 @@ def _():
         assert cv2.imread(str(out), cv2.IMREAD_UNCHANGED).shape[:2] == dv.src.shape[:2]
         dv.delete_adjustment()
         assert dv.params["local"] == []
+    finally:
+        w.develop.flush_settings()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
+@check("tone: white point follows the photo's headroom (JPEG white stays white, RAW highlights fit)")
+def _():
+    import ir_tone as T
+    for hr in (1.0, 4.0):
+        p = dict(C.default_params(), tone_curve="sigmoid")
+        st = [s for s in C.build_steps(p, [], hr) if s["op"] == "scene"][0]
+        assert abs(st["white"] - hr) < 1e-6, st["white"]
+        lin = np.array([[[hr, hr, hr], [hr * 0.75] * 3, [0.18] * 3]], np.float32)
+        out = T.tone_curve(lin, "sigmoid", 1.0, st["white"], 100)
+        assert out[0, 0, 0] > 0.985, f"headroom {hr}: brightest value shown at {out[0, 0, 0]:.3f}"
+        assert out[0, 1, 0] < out[0, 0, 0] - 0.01, "highlights below white still distinct"
+        assert abs(out[0, 2, 0] - 0.18) < 0.01
+        soft = T.tone_curve(lin, "soft", 1.0, st["white"], 100)
+        assert soft[0, 0, 0] > 0.985 and abs(soft[0, 2, 0] - 0.18) < 1e-4
+
+
+@check("measure: runs only up to the last automatic step, same values")
+def _():
+    img = C.to_float(scene(400, 300, 12))
+    p = dict(C.default_params(), mixer=C.SWAP_RB, auto_levels=True, sharpen=60, glow=30)
+    steps = C.build_steps(p)
+    a = C.measure(steps, img, 400)
+    s = a["stats"]
+    assert list(s) == [i for i, st in enumerate(steps) if st["op"] == "auto_levels"]
+    full = dict(C.measure([*steps], img, 400))
+    assert np.allclose(full["stats"][list(s)[0]][0], s[list(s)[0]][0])
+
+
+@check("develop tab: looks keep or bring detail, reset crop, lens-corrected tools, mask preview (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+    from unveil import develop_tab as DTB
+
+    def wait(cond, secs=30):
+        t = time.time()
+        while time.time() - t < secs:
+            app.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+    d = TMP / "devtab3"
+    d.mkdir(exist_ok=True)
+    f = d / "LOOKS_01.png"
+    img = np.clip(C.to_float(scene(800, 500, 13)) * 0.5, 0, 1)
+    cv2.imwrite(str(f), cv2.cvtColor((img * 65535).astype(np.uint16), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    try:
+        dv = w.develop
+        dv.load(f)
+        assert wait(lambda: not dv.loading and dv.base is not None)
+        # 1. a built-in look keeps the photo's detail settings
+        dv.params.update(nr_lum=40, clarity=25, lens_on=True)
+        dv.apply_preset(C.BUILTIN_PRESETS[1]["name"])
+        assert dv.params["nr_lum"] == 40 and dv.params["clarity"] == 25 and dv.params["lens_on"]
+        # 2. a saved look brings its own (and leaves camera / lens settings alone)
+        dv.params.update(tone_curve="sigmoid", clarity=60, nr_lum=10)
+        look = {k: v for k, v in dv.params.items() if k not in DTB.RETOUCH + DTB.CAMERA}
+        lp = dv._user_dir() / "TestLook.json"
+        C.save_look(lp, "TestLook", look, [], about="test")
+        dv._fill_presets()
+        dv.params.update(tone_curve="clip", clarity=0, nr_lum=0, lens_on=False)
+        dv.apply_preset("My look: TestLook")
+        assert dv.params["tone_curve"] == "sigmoid" and dv.params["clarity"] == 60 and dv.params["nr_lum"] == 10
+        assert dv.params["lens_on"] is False, "a look must not switch lens correction"
+        assert "lens_on" not in json.loads(lp.read_text(encoding="utf-8")).get("params", {})
+        # 3. reset crop clears the tilt
+        dv.params.update(persp_v=5.0, persp_h=-3.0, angle=2.0)
+        dv.reset_crop()
+        assert dv.params["persp_v"] == 0 and dv.params["persp_h"] == 0 and dv.params["angle"] == 0
+        # 4. the auto tools and the heal search use the lens-corrected photo
+        assert dv._lc() is not None and dv._lc().shape == dv.base.shape
+        shifted = np.roll(dv.base, 7, axis=1)
+        dv.base_lc = shifted
+        assert dv._lc() is shifted
+        dv.base_lc = dv.base
+        # 5. the mask preview is worked out on the finished colours, not the original
+        dv.params.update(lens_on=False, tone_curve="clip", clarity=0, nr_lum=0, exposure=2.0)
+        dv.add_adjustment(None)                             # range only: brightness 60..100 %
+        dv.canvas.set_tool(None)
+        dv.show_mask_chk.setChecked(True)
+        assert wait(lambda: dv.src is not None)
+        z, ox, oy, cw, ch = dv.canvas.view()
+        r = {"params": dv._eff_params(copy.deepcopy(dv.params)), "steps": [], "clip": False, "zoom": z,
+             "ox": ox, "oy": oy, "cw": cw, "ch": ch, "quick": False, "original": False, "src": dv.src,
+             "ver": dv.src_ver, "split": False, "outclip": False, "visualize": False, "an": dv.analysis,
+             "headroom": dv.headroom, "nlf": None, "maskctx": dv._mask_ctx(), "mask_show": dv._mask_shown(),
+             "mask_index": 0}
+        rgb, _, _ = dv._render(r)
+        red = (rgb[..., 0].astype(int) - rgb[..., 1] > 60).mean()
+        src_bright = (C.to_float(dv.src).mean(2) > 0.6).mean()
+        assert red > src_bright + 0.2, f"preview red {red:.2f}, bright before the look {src_bright:.2f}"
     finally:
         w.develop.flush_settings()
         w.server.close()

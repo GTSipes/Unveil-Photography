@@ -43,10 +43,13 @@ SAVE_FORMATS = {"TIFF (16-bit)": ".tif", "JPEG": ".jpg", "PNG (16-bit)": ".png",
                 "Layers for GIMP / Krita (.ora)": ".ora"}
 RETOUCH = ("spots", "spots_ref", "angle", "crop", "aspect", "persp_v", "persp_h", "local")   # this photo's own
 PER_PHOTO = ("wb", "temp", "tint", "exposure") + RETOUCH          # kept when a look is applied
-DETAIL = ("nr_lum", "nr_color", "sharpen", "sharpen_radius", "sharpen_mask", "clarity", "texture", "dehaze",
-          "auto_dust", "lens_on", "lens_name", "lens_dist", "lens_tca", "lens_vig", "flat", "flat_strength",
-          "tone_curve", "tm_contrast", "tm_white", "tm_preserve", "teq", "teq_smooth", "teq_detail")
-KEEP_ON_LOOK = PER_PHOTO + DETAIL                                  # a look changes colour, not these
+LOOK_DETAIL = ("nr_lum", "nr_color", "sharpen", "sharpen_radius", "sharpen_mask", "clarity", "texture", "dehaze",
+               "tone_curve", "tm_contrast", "tm_white_ev", "tm_preserve", "teq", "teq_smooth", "teq_detail")
+CAMERA = ("auto_dust", "lens_on", "lens_name", "lens_dist", "lens_tca", "lens_vig", "flat", "flat_strength")
+DETAIL = LOOK_DETAIL + CAMERA
+# applying a look keeps the photo's own settings and its camera / lens settings; detail and tone
+# settings are kept only when the look doesn't have its own (built-in looks don't)
+KEEP_ON_LOOK = PER_PHOTO + DETAIL
 ASPECTS = {"Original": "orig", "Free": None, "1:1": 1.0, "3:2": 1.5, "2:3": 2 / 3, "4:3": 4 / 3, "3:4": 0.75,
            "5:4": 1.25, "4:5": 0.8, "16:9": 16 / 9, "9:16": 9 / 16, "2:1": 2.0}
 SPOT_KINDS = {"Heal": "heal", "Clone": "clone", "Dust shadow": "dust"}
@@ -142,6 +145,7 @@ class DevelopTab(QtWidgets.QWidget):
         self._hist_key = None
         self._dust_stop = None           # set while a dust map is being made
         self.headroom = 1.0              # how far above white the photo on screen reaches (RAW: 4)
+        self.base_lc = None              # the developed photo after dust / flat field / lens, before spots
         self.meta = {}                   # camera, ISO, lens... of the photo on screen (ir_meta)
         self.nlf = None                  # its noise model (ir_noise)
         self.extras = {}                 # lens correction / flat field in use (unveil.lenses)
@@ -371,8 +375,9 @@ class DevelopTab(QtWidgets.QWidget):
         s.row(self.tone_box, None, label="Tone curve")
         _tip(self._slider(s, "  contrast", "tm_contrast", 0.5, 2.0, "{:.2f}", 1.0, step=0.01),
              "Contrast around mid-grey (1 = as the photo is)")
-        _tip(self._slider(s, "  white point", "tm_white", 0.3, 3.0, "{:+.1f} EV", 1.0, step=0.1),
-             "How far above white is still shown with detail (more = softer highlights)")
+        _tip(self._slider(s, "  white point", "tm_white_ev", -2.0, 1.0, "{:+.1f} EV", 0.0, step=0.1),
+             "0: the brightest value the photo holds becomes white (RAW: 2 stops above the old white, "
+             "JPEG/TIFF: white itself). Lower: brighter, more contrast at the top; higher: softer highlights")
         _tip(self._slider(s, "  preserve hue", "tm_preserve", 0, 100, "{:.0f}%", 100.0),
              "100%: colours keep their hue as they brighten. 0%: bright colours drift to white like film")
         s.row(hint("Tone equalizer - brighten (+) or darken (-) each brightness zone; an edge-aware mask "
@@ -493,7 +498,7 @@ class DevelopTab(QtWidgets.QWidget):
                      "Also make level lines level (both tilts + turn)"), None)
         s.row(button("Auto straighten", self.auto_straighten, "Level the horizon or make buildings upright, "
                                                               "from the photo's long straight lines"),
-              button("Reset crop", self.reset_crop, "No crop, no turning"),
+              button("Reset crop", self.reset_crop, "No crop, no turning, no tilt"),
               button("Done", lambda: self.toggle_crop(False)), None)
         self.crop_lbl = hint("")
         s.row(self.crop_lbl)
@@ -819,7 +824,9 @@ class DevelopTab(QtWidgets.QWidget):
         if look is None:
             return
         core.alog(f"Develop: look '{name}'")
-        keep = {k: copy.deepcopy(self.params[k]) for k in KEEP_ON_LOOK}
+        own = look.get("params") or {}
+        keep = {k: copy.deepcopy(self.params[k]) for k in PER_PHOTO + CAMERA}
+        keep.update({k: copy.deepcopy(self.params[k]) for k in LOOK_DETAIL if k not in own})
         steps = copy.deepcopy(look.get("steps") or [])
         steps = [dict(s, supported=s.get("supported", True), enabled=s.get("enabled", True)) for s in steps]
         self.params, steps, _lifted = C.lift_to_params(steps, look.get("params"))
@@ -859,7 +866,8 @@ class DevelopTab(QtWidgets.QWidget):
         if path.exists() and QtWidgets.QMessageBox.question(self, "Save look", f"Replace the look '{name}'?") \
                 != QtWidgets.QMessageBox.Yes:
             return
-        look = {k: v for k, v in self.params.items() if k not in RETOUCH}      # a look has no spots or crop
+        # a look has no spots, crop or masks, and no camera / lens settings
+        look = {k: v for k, v in self.params.items() if k not in RETOUCH + CAMERA}
         C.save_look(path, name, look, self.action_steps, about=f"Saved {time.strftime('%Y-%m-%d')}")
         self._fill_presets(select=f"My look: {name}")
         self.status.emit(f"Saved the look '{name}'.")
@@ -1290,8 +1298,10 @@ class DevelopTab(QtWidgets.QWidget):
                     core.alog(f"Develop: dust map not used for {path}: {e}", "warning")
                     dust = []
                 extras = LN.prepare_extras(prep_params, meta)
-                work = C.prepare(img, prep_params, dust if prep_params.get("auto_dust") else [], extras)
+                stages = {}
+                work = C.prepare(img, prep_params, dust if prep_params.get("auto_dust") else [], extras, stages)
                 info["_base"], info["_dust"] = img, dust
+                info["_base_lc"] = stages.get("lens", img)
                 info["_meta"], info["_extras"] = meta, extras
                 info["_nlf"] = LN.noise_model(work, meta)
                 self.bridge.message.emit("loaded", (token, work, info, analysis_of(work), time.time() - t0))
@@ -1328,6 +1338,7 @@ class DevelopTab(QtWidgets.QWidget):
         self.provisional = True
         self.src, self.analysis = img, an
         self.base, self.geom, self.dust_spots = None, None, []     # no spot editing on the camera preview
+        self.base_lc = None
         self.headroom, self.nlf = 1.0, None
         self.src_ver += 1
         self.levels = {}
@@ -1349,6 +1360,7 @@ class DevelopTab(QtWidgets.QWidget):
         old_size = self.canvas.size_img
         self.loading = False
         self.base = info.pop("_base", None)
+        self.base_lc = info.pop("_base_lc", None)
         self.dust_spots = info.pop("_dust", None) or []
         self.meta = info.pop("_meta", None) or {}
         self.extras = info.pop("_extras", None) or {}
@@ -1357,6 +1369,8 @@ class DevelopTab(QtWidgets.QWidget):
         self.selected_adj = None
         if self.base is None:                       # a video frame
             self.base = img
+        if self.base_lc is None:
+            self.base_lc = self.base
         self.prep_token += 1                        # anything prepared for the last photo is stale
         self.selected_spot = None
         self._spot_history = []
@@ -1529,7 +1543,7 @@ class DevelopTab(QtWidgets.QWidget):
     def _show_video_frame(self, token, pos, img):
         if token != self.seek_token or not self.is_video() or img.shape != self.src.shape:
             return
-        self.src = self.base = img
+        self.src = self.base = self.base_lc = img
         self.src_info["frame"] = pos
         self.src_ver += 1
         self.levels = {}
@@ -1650,10 +1664,10 @@ class DevelopTab(QtWidgets.QWidget):
             return
         work = C.prepare(job["base"], p, job["dust"], extras)
         steps = job["steps"]
-        ctx = C.measure(steps, analysis_of(work), work.shape[1])
+        ctx = C.measure(steps, analysis_of(work), work.shape[1],
+                        C.mask_context(p, job["base"].shape[1], job["base"].shape[0], extras.get("focal35")))
         if p.get("nr_lum") or p.get("nr_color"):
             ctx["nlf"] = LN.noise_model(work, job.get("meta") or {})
-        ctx.update(C.mask_context(p, job["base"].shape[1], job["base"].shape[0], extras.get("focal35")))
         before = C.run_steps(C.to_float(work), C.build_steps(C.default_params(), [], job.get("headroom", 1.0)),
                              {"scale": 1.0, "full_width": work.shape[1]})
         layers = [(f"Unveil - {job['look']}", out, True),
@@ -1667,6 +1681,11 @@ class DevelopTab(QtWidgets.QWidget):
         R.save_ora(f, layers, merged=out)
 
     # ================================================================ spots
+    def _lc(self):
+        """The photo spots, masks and the auto tools work on: lens-corrected if lens correction is on."""
+        lc = self.base_lc
+        return lc if lc is not None and self.base is not None and lc.shape == self.base.shape else self.base
+
     def _base_wh(self):
         h, w = self.base.shape[:2]
         return w, h
@@ -1765,7 +1784,7 @@ class DevelopTab(QtWidgets.QWidget):
     def _find_source(self, sp, bx, by, r, k):
         W, H_ = self._base_wh()
         avoid = [(v[0], v[1], v[2]) for v in self._spots_base() if v is not None]
-        sx, sy = R.find_source(self.base, bx, by, r, avoid)
+        sx, sy = R.find_source(self._lc(), bx, by, r, avoid)
         sp["sx"], sp["sy"] = round((sx - W / 2) / k, 2), round((sy - H_ / 2) / k, 2)
 
     def _spots_base(self):
@@ -2120,7 +2139,7 @@ class DevelopTab(QtWidgets.QWidget):
     def auto_straighten(self, *_):
         if self.base is None or self.is_video():
             return
-        a = R.auto_straighten(self.base)
+        a = R.auto_straighten(self._lc())
         if a is None:
             self.status.emit("Couldn't find a clear horizon or upright lines to level by.")
             return
@@ -2131,8 +2150,9 @@ class DevelopTab(QtWidgets.QWidget):
         self._angle_changed(False)
 
     def reset_crop(self, *_):
-        self.params.update(angle=0.0, crop=None, aspect="Original")
-        self.sliders["angle"].set_value(0.0)
+        self.params.update(angle=0.0, crop=None, aspect="Original", persp_v=0.0, persp_h=0.0)
+        for k in ("angle", "persp_v", "persp_h"):
+            self.sliders[k].set_value(0.0)
         self.aspect_box.setCurrentText("Original")
         if self.crop_mode:
             self._crop_edit = [0, 0, 1, 1]
@@ -2296,7 +2316,7 @@ class DevelopTab(QtWidgets.QWidget):
         if self.base is None or self.is_video():
             return
         try:
-            res = R.auto_perspective(self.base, mode, LN.focal35(self.meta))
+            res = R.auto_perspective(self._lc(), mode, LN.focal35(self.meta))
         except Exception as e:
             res = None
             core.alog(f"Develop: auto upright failed: {e}", "warning")
@@ -2585,18 +2605,21 @@ class DevelopTab(QtWidgets.QWidget):
         def work():
             try:
                 extras = LN.prepare_extras(p, meta)
-                img = C.prepare(base, p, dust, extras)
+                stages = {}
+                img = C.prepare(base, p, dust, extras, stages)
                 nlf = LN.noise_model(img, meta)
-                self.bridge.message.emit("prepared", (token, base, img, analysis_of(img), extras, nlf))
+                self.bridge.message.emit("prepared", (token, base, img, analysis_of(img), extras, nlf,
+                                                      stages.get("lens", base)))
             except Exception as e:
                 core.alog(f"Develop: spots/crop failed: {e}", "error", exc=True)
                 self.bridge.message.emit("render_error", e)
         threading.Thread(target=work, daemon=True).start()
 
-    def _prepared(self, token, base, img, an, extras=None, nlf=None):
+    def _prepared(self, token, base, img, an, extras=None, nlf=None, base_lc=None):
         if token != self.prep_token or base is not self.base:
             return
         self.extras, self.nlf = extras or {}, nlf
+        self.base_lc = base_lc if base_lc is not None else base
         self._update_lens_label()
         old = self.canvas.size_img
         self.src, self.analysis = img, an
@@ -2649,7 +2672,8 @@ class DevelopTab(QtWidgets.QWidget):
         with self.ctx_lock:
             if self.ctx_cache[0] == key:
                 return dict(self.ctx_cache[1])
-        ctx = C.measure(steps, self.analysis, self.src.shape[1]) if self.analysis is not None else {}
+        ctx = C.measure(steps, self.analysis, self.src.shape[1], self._mask_ctx()) \
+            if self.analysis is not None else {}
         with self.ctx_lock:
             self.ctx_cache = (key, ctx)
         return dict(ctx)
@@ -2668,7 +2692,7 @@ class DevelopTab(QtWidgets.QWidget):
                         "split": self.split_chk.isChecked(), "outclip": self.hist.show_clip,
                         "visualize": self.vis_chk.isChecked(), "an": self.analysis,
                         "headroom": self.headroom, "nlf": self.nlf, "maskctx": self._mask_ctx(),
-                        "mask_show": self._mask_shown()}
+                        "mask_show": self._mask_shown(), "mask_index": self.selected_adj or 0}
         self.req_event.set()
         if not full:
             self.full_timer.start()
@@ -2751,8 +2775,15 @@ class DevelopTab(QtWidgets.QWidget):
             out[lo] = (0.15, 0.35, 1.0)
         if r.get("mask_show") and not r.get("visualize"):
             import ir_tone as T
+            li = next((i for i, st in enumerate(steps) if st.get("op") == "local"), len(steps))
+            pre = self._run_range(C.to_float(lv[b0:b1, a0:a1]), steps, ctx, 0, li) if not r["original"] \
+                else C.to_float(lv[b0:b1, a0:a1])
+            before_adj = [a for a in (r["params"].get("local") or [])[:max(0, r.get("mask_index", 0))]
+                          if a.get("on", True)]
+            if before_adj:
+                pre = T.op_local(pre, before_adj, ctx)
+            reg = pre[sy0 - b0:sy0 - b0 + (sy1 - sy0), sx0 - a0:sx0 - a0 + (sx1 - sx0)]
             mctx = dict(ctx, origin=(sx0, sy0))
-            reg = C.to_float(lv[sy0:sy1, sx0:sx1])
             m = T.mask_preview(r["mask_show"], reg, mctx)
             if m.shape[1] != dw or m.shape[0] != dh:
                 m = cv2.resize(m, (dw, dh), interpolation=cv2.INTER_LINEAR)

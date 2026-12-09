@@ -590,9 +590,10 @@ def default_params():
         # retouch and geometry (applied to the photo before the recipe; see prepare())
         "spots": [], "spots_ref": None, "auto_dust": False,
         "angle": 0.0, "crop": None, "aspect": "Original", "persp_v": 0.0, "persp_h": 0.0,
-        # tone (ir_tone): curve clip / sigmoid / soft; white point in EV above white;
+        # tone (ir_tone): curve clip / sigmoid / soft; white point in EV from the brightest value
+        # the photo holds (0 = all of it: RAW 2 stops above white, JPEG/TIFF white itself);
         # tone equalizer: EV per zone (ir_tone.TEQ_ZONES)
-        "tone_curve": "clip", "tm_contrast": 1.0, "tm_white": 1.0, "tm_preserve": 100,
+        "tone_curve": "clip", "tm_contrast": 1.0, "tm_white_ev": 0.0, "tm_preserve": 100,
         "teq": [0.0] * 7, "teq_smooth": 50, "teq_detail": 50,
         # local adjustments: [{name, on, shapes, range, invert, opacity, mask_blur, exposure, ...}]
         "local": [],
@@ -638,7 +639,8 @@ def build_steps(params, action_steps=(), headroom=1.0):
     if p.get("tone_curve", "clip") != "clip" or any(abs(x) > 1e-4 for x in teq):
         steps.append({"op": "scene", "gains": g.tolist(), "ev": float(p["exposure"]) + hr,
                       "curve": p.get("tone_curve", "clip"), "contrast": float(p.get("tm_contrast", 1.0)),
-                      "white": float(2.0 ** float(p.get("tm_white", 1.0))), "preserve": float(p.get("tm_preserve", 100)),
+                      "white": float(max(float(headroom or 1.0), 1.0) * 2.0 ** float(p.get("tm_white_ev", 0.0))),
+                      "preserve": float(p.get("tm_preserve", 100)),
                       "zones": teq if any(abs(x) > 1e-4 for x in teq) else None,
                       "smoothing": float(p.get("teq_smooth", 50)), "detail": float(p.get("teq_detail", 50))})
     elif not np.allclose(g, 1) or p["exposure"] or hr:
@@ -990,14 +992,19 @@ def run_steps(img, steps, ctx):
     return out
 
 
-def measure(steps, analysis_img, full_width):
+def measure(steps, analysis_img, full_width, extra=None):
     """Run the recipe on a small copy of the whole photo to fix the values of
-    automatic steps (Auto Levels), so preview and export match."""
-    ctx = {"stats": {}, "measure": True, "full_width": full_width,
-           "scale": analysis_img.shape[1] / max(full_width, 1)}
-    if any(s.get("op") in AUTO_OPS for s in steps):
-        run_steps(analysis_img, steps, ctx)
+    automatic steps (Auto Levels, dehaze, masks' haze colour), so preview and export
+    match. Only the steps up to the last automatic one are run. extra: more context
+    (where masks sit on the photo: mask_context()), returned with the result."""
+    ctx = dict(extra or {})
+    ctx.update(stats={}, measure=True, full_width=full_width, origin=(0, 0),
+               scale=analysis_img.shape[1] / max(full_width, 1))
+    last = max((i for i, s in enumerate(steps) if s.get("op") in AUTO_OPS), default=-1)
+    if last >= 0:
+        run_steps(analysis_img, steps[:last + 1], ctx)
     ctx.pop("measure", None)
+    ctx.pop("origin", None)
     return ctx
 
 
@@ -1720,7 +1727,10 @@ def describe_step(s):
 
 # ==================================================================== I/O of looks
 def save_look(path, name, params, action_steps=None, about=""):
-    data = {"name": name, "about": about, "params": merge_params(params),
+    given = set(params or {})
+    full = merge_params(params)
+    # only what the look carries (no padding with camera / lens or retouch defaults)
+    data = {"name": name, "about": about, "params": {k: v for k, v in full.items() if k in given},
             "steps": copy.deepcopy(action_steps or [])}
     Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -1732,7 +1742,7 @@ def load_look(path):
 
 
 # ============================================================ retouch + geometry
-def prepare(img, params, dust_spots=(), pre=None):
+def prepare(img, params, dust_spots=(), pre=None, stages=None):
     """The photo the recipe works on, in this order (as darktable): sensor dust removed
     (dust map, sensor positions), flat field / lens vignetting, lens distortion and
     colour fringing, spots, then straightened, tilted and cropped (ir_retouch / ir_lens).
@@ -1755,6 +1765,8 @@ def prepare(img, params, dust_spots=(), pre=None):
         out = L.apply_flat(out, pre["flat"], float(p.get("flat_strength", 100)) / 100)
     if pre.get("lens") is not None:
         out = pre["lens"].apply(out)
+    if stages is not None:
+        stages["lens"] = out          # dust, flat field and lens done; spots and geometry not yet
     if spots:
         out = R.apply_spots(out, spots, ref, ())
     if same_shape:

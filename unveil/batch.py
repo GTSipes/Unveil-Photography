@@ -142,10 +142,9 @@ def render(base, params, action_steps, src, headroom=1.0, meta=None, dust=None, 
     h, w = work.shape[:2]
     s = min(1.0, 900 / max(w, h))
     analysis = C.to_float(cv2.resize(work, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA))
-    ctx = C.measure(steps, analysis, w)
+    ctx = C.measure(steps, analysis, w, C.mask_context(params, base.shape[1], base.shape[0], ex.get("focal35")))
     if params.get("nr_lum") or params.get("nr_color"):
         ctx["nlf"] = LN.noise_model(work, meta)
-    ctx.update(C.mask_context(params, base.shape[1], base.shape[0], ex.get("focal35")))
     return C.render_full(work, steps, ctx, progress=progress)
 
 

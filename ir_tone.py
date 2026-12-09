@@ -91,7 +91,8 @@ def tone_curve(lin, curve, contrast=1.0, white=4.0, preserve=100.0):
         prm = sigmoid_params(contrast, white)
         f = lambda v: _sigmoid(v, prm)
     else:
-        f = lambda v: _soft(v, 0.8, white)
+        knee = min(0.8, 0.8 * white)
+        f = lambda v: _soft(v, knee, white)
     per = f(lin)
     if preserve <= 0:
         return np.clip(per, 0, 1)
