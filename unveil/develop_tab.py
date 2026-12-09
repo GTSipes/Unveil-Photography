@@ -47,6 +47,13 @@ LOOK_DETAIL = ("nr_lum", "nr_color", "sharpen", "sharpen_radius", "sharpen_mask"
                "tone_curve", "tm_contrast", "tm_white_ev", "tm_preserve", "teq", "teq_smooth", "teq_detail")
 CAMERA = ("auto_dust", "lens_on", "lens_name", "lens_dist", "lens_tca", "lens_vig", "flat", "flat_strength")
 DETAIL = LOOK_DETAIL + CAMERA
+
+
+def lens_key(params, dust):
+    """What the lens-corrected stage (dust, flat field, lens) depends on besides the photo."""
+    p = params or {}
+    return json.dumps([[p.get(k) for k in CAMERA],
+                       [[float(v) for v in d] for d in dust] if p.get("auto_dust") else []], default=str)
 # applying a look keeps the photo's own settings and its camera / lens settings; detail and tone
 # settings are kept only when the look doesn't have its own (built-in looks don't)
 KEEP_ON_LOOK = PER_PHOTO + DETAIL
@@ -146,6 +153,10 @@ class DevelopTab(QtWidgets.QWidget):
         self._dust_stop = None           # set while a dust map is being made
         self.headroom = 1.0              # how far above white the photo on screen reaches (RAW: 4)
         self.base_lc = None              # the developed photo after dust / flat field / lens, before spots
+        self._lc_key = None              # the camera settings base_lc (and the noise model) were made with
+        self._prep_lock = threading.Lock()
+        self._prep_next = None           # the newest spots / crop job waiting (older ones are dropped)
+        self._prep_busy = False
         self.meta = {}                   # camera, ISO, lens... of the photo on screen (ir_meta)
         self.nlf = None                  # its noise model (ir_noise)
         self.extras = {}                 # lens correction / flat field in use (unveil.lenses)
@@ -1302,8 +1313,9 @@ class DevelopTab(QtWidgets.QWidget):
                 work = C.prepare(img, prep_params, dust if prep_params.get("auto_dust") else [], extras, stages)
                 info["_base"], info["_dust"] = img, dust
                 info["_base_lc"] = stages.get("lens", img)
+                info["_lc_key"] = lens_key(prep_params, dust)
                 info["_meta"], info["_extras"] = meta, extras
-                info["_nlf"] = LN.noise_model(work, meta)
+                info["_nlf"] = LN.noise_model(stages.get("lens", img), meta)   # before spots and crop
                 self.bridge.message.emit("loaded", (token, work, info, analysis_of(work), time.time() - t0))
             except Exception as e:
                 core.alog(f"Develop: could not load {path}: {e}", "warning", exc=True)
@@ -1338,7 +1350,7 @@ class DevelopTab(QtWidgets.QWidget):
         self.provisional = True
         self.src, self.analysis = img, an
         self.base, self.geom, self.dust_spots = None, None, []     # no spot editing on the camera preview
-        self.base_lc = None
+        self.base_lc, self._lc_key = None, None
         self.headroom, self.nlf = 1.0, None
         self.src_ver += 1
         self.levels = {}
@@ -1361,6 +1373,7 @@ class DevelopTab(QtWidgets.QWidget):
         self.loading = False
         self.base = info.pop("_base", None)
         self.base_lc = info.pop("_base_lc", None)
+        self._lc_key = info.pop("_lc_key", None)
         self.dust_spots = info.pop("_dust", None) or []
         self.meta = info.pop("_meta", None) or {}
         self.extras = info.pop("_extras", None) or {}
@@ -1544,6 +1557,7 @@ class DevelopTab(QtWidgets.QWidget):
         if token != self.seek_token or not self.is_video() or img.shape != self.src.shape:
             return
         self.src = self.base = self.base_lc = img
+        self._lc_key = None
         self.src_info["frame"] = pos
         self.src_ver += 1
         self.levels = {}
@@ -1662,12 +1676,13 @@ class DevelopTab(QtWidgets.QWidget):
         if f.suffix.lower() != ".ora":
             C.save_result(f, out, src)
             return
-        work = C.prepare(job["base"], p, job["dust"], extras)
+        stages = {}
+        work = C.prepare(job["base"], p, job["dust"], extras, stages)
         steps = job["steps"]
         ctx = C.measure(steps, analysis_of(work), work.shape[1],
                         C.mask_context(p, job["base"].shape[1], job["base"].shape[0], extras.get("focal35")))
         if p.get("nr_lum") or p.get("nr_color"):
-            ctx["nlf"] = LN.noise_model(work, job.get("meta") or {})
+            ctx["nlf"] = LN.noise_model(stages.get("lens", work), job.get("meta") or {})
         before = C.run_steps(C.to_float(work), C.build_steps(C.default_params(), [], job.get("headroom", 1.0)),
                              {"scale": 1.0, "full_width": work.shape[1]})
         layers = [(f"Unveil - {job['look']}", out, True),
@@ -2601,25 +2616,58 @@ class DevelopTab(QtWidgets.QWidget):
             p["crop"] = [0, 0, 1, 1]
         self.autosave_timer.start()
         meta = dict(self.meta)
+        key = lens_key(p, self.dust_spots)
+        # same camera settings: the lens-corrected photo and its noise model are kept,
+        # only spots and straighten / crop are redone
+        cached = (self.base_lc, self.nlf) if (key == self._lc_key and self.base_lc is not None
+                                              and self.base_lc.shape == base.shape) else None
 
         def work():
+            if token != self.prep_token:
+                return                                   # a newer change is on its way
             try:
                 extras = LN.prepare_extras(p, meta)
                 stages = {}
-                img = C.prepare(base, p, dust, extras, stages)
-                nlf = LN.noise_model(img, meta)
-                self.bridge.message.emit("prepared", (token, base, img, analysis_of(img), extras, nlf,
-                                                      stages.get("lens", base)))
+                if cached is not None:
+                    lc, nlf = cached
+                    img = C.prepare(base, p, dust, extras, stages, lens_stage=lc)
+                else:
+                    img = C.prepare(base, p, dust, extras, stages)
+                    lc = stages.get("lens", base)
+                    nlf = LN.noise_model(lc, meta)
+                if token != self.prep_token:
+                    return
+                self.bridge.message.emit("prepared", (token, base, img, analysis_of(img), extras, nlf, lc, key))
             except Exception as e:
                 core.alog(f"Develop: spots/crop failed: {e}", "error", exc=True)
                 self.bridge.message.emit("render_error", e)
-        threading.Thread(target=work, daemon=True).start()
+        self._submit_prep(work)
 
-    def _prepared(self, token, base, img, an, extras=None, nlf=None, base_lc=None):
+    def _submit_prep(self, fn):
+        """Run spots / crop jobs on one background thread, newest only (a job that
+        was replaced before it started is skipped)."""
+        with self._prep_lock:
+            self._prep_next = fn
+            if self._prep_busy:
+                return
+            self._prep_busy = True
+
+        def loop():
+            while True:
+                with self._prep_lock:
+                    job, self._prep_next = self._prep_next, None
+                    if job is None:
+                        self._prep_busy = False
+                        return
+                job()
+        threading.Thread(target=loop, daemon=True, name="develop-prepare").start()
+
+    def _prepared(self, token, base, img, an, extras=None, nlf=None, base_lc=None, lc_key=None):
         if token != self.prep_token or base is not self.base:
             return
         self.extras, self.nlf = extras or {}, nlf
         self.base_lc = base_lc if base_lc is not None else base
+        self._lc_key = lc_key
         self._update_lens_label()
         old = self.canvas.size_img
         self.src, self.analysis = img, an
@@ -2826,20 +2874,7 @@ class DevelopTab(QtWidgets.QWidget):
     def _run_range(out, steps, ctx, lo, hi):
         """C.run_steps for steps[lo:hi], keeping the steps' real positions (automatic
         steps look up their measured values by position)."""
-        group = []
-        for i in range(lo, hi):
-            s = steps[i]
-            if C._is_pointwise(s, ctx, i):
-                group.append((i, s))
-                continue
-            if group:
-                out = C._apply_tables(out, group, ctx) if len(group) > 1 or out.size > 3 * C._TN else \
-                    C.run_step(out, group[0][1], ctx, group[0][0])
-                group = []
-            out = C.run_step(out, s, ctx, i)
-        if group:
-            out = C._apply_tables(out, group, ctx)
-        return out
+        return C.run_steps(out, steps, ctx, lo, hi)
 
     @staticmethod
     def _snap(steps, ctx, d):

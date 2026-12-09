@@ -17,6 +17,8 @@ Nothing here touches the original files.
 from __future__ import annotations
 
 import math
+import threading
+from contextlib import contextmanager
 
 import cv2
 import numpy as np
@@ -50,15 +52,76 @@ def box_mean(x, r):
     return cv2.boxFilter(x, -1, (k, k), borderType=cv2.BORDER_REFLECT)
 
 
-def guided_filter(guide, src, r, eps):
-    """He et al.'s guided filter (grey guide): edge-preserving smoothing."""
-    r = max(1, int(round(r)))
-    mi, mp = box_mean(guide, r), box_mean(src, r)
-    cov = box_mean(guide * src, r) - mi * mp
-    var = box_mean(guide * guide, r) - mi * mi
-    a = cov / (var + eps)
-    b = mp - a * mi
-    return box_mean(a, r) * guide + box_mean(b, r)
+_GRID = threading.local()
+
+
+@contextmanager
+def grid_origin(xy):
+    """Where the region being worked on sits in the photo (x, y), for this thread:
+    the fast guided filter's coarse grid is anchored to the photo, so strips and
+    preview crops get the same result as the whole photo."""
+    prev = getattr(_GRID, "o", (0, 0))
+    _GRID.o = (int(xy[0]), int(xy[1])) if xy else (0, 0)
+    try:
+        yield
+    finally:
+        _GRID.o = prev
+
+
+def guided_step(r):
+    """Coarse-grid step for a guided filter of radius r (1 = exact). The averages a
+    guided filter takes are smooth at large radii, so they're worked out on a copy
+    1/step the size (He & Sun's fast guided filter, step <= r/16): on photos no further from
+    exact than a 3% change of radius; 3-6x faster."""
+    if r < 32:
+        return 1
+    return int(min(8, 2 ** math.floor(math.log2(r / 16.0))))
+
+
+def _down(x, s, top, left, H, W):
+    h, w = x.shape
+    if top or left or H != h + top or W != w + left:
+        x = cv2.copyMakeBorder(x, top, H - h - top, left, W - w - left, cv2.BORDER_REFLECT)
+    return cv2.resize(x, (W // s, H // s), interpolation=cv2.INTER_AREA)
+
+
+def guided_filter(guide, src, r, eps, exact=False):
+    """He et al.'s guided filter (grey guide): edge-preserving smoothing. src may be
+    one image or a list (same guide: its averages are worked out once)."""
+    many = isinstance(src, (list, tuple))
+    srcs = list(src) if many else [src]
+    s = 1 if exact else guided_step(r)
+    if s == 1:
+        r = max(1, int(round(r)))
+        mi = box_mean(guide, r)
+        var = box_mean(guide * guide, r) - mi * mi
+        outs = []
+        for p in srcs:
+            mp = mi if p is guide else box_mean(p, r)
+            cov = var if p is guide else box_mean(guide * p, r) - mi * mp
+            a = cov / (var + eps)
+            b = mp - a * mi
+            outs.append(box_mean(a, r) * guide + box_mean(b, r))
+        return outs if many else outs[0]
+    h, w = guide.shape
+    ox, oy = getattr(_GRID, "o", (0, 0))
+    top, left = oy % s, ox % s
+    H, W = -(-(h + top) // s) * s, -(-(w + left) // s) * s
+    I = _down(guide, s, top, left, H, W)
+    rs = max(1, int(round(r / s)))
+    mi = box_mean(I, rs)
+    var = box_mean(I * I, rs) - mi * mi
+    outs = []
+    for p in srcs:
+        q = I if p is guide else _down(p, s, top, left, H, W)
+        mp = mi if p is guide else box_mean(q, rs)
+        cov = var if p is guide else box_mean(I * q, rs) - mi * mp
+        a = cov / (var + eps)
+        b = mp - a * mi
+        A = cv2.resize(box_mean(a, rs), (W, H), interpolation=cv2.INTER_LINEAR)[top:top + h, left:left + w]
+        B = cv2.resize(box_mean(b, rs), (W, H), interpolation=cv2.INTER_LINEAR)[top:top + h, left:left + w]
+        outs.append(A * guide + B)
+    return outs if many else outs[0]
 
 
 def _disk(h, w, cx, cy):
@@ -245,22 +308,53 @@ def dust(img_f, cx, cy, r, min_strength=0.0, max_strength=0.85):
     return a
 
 
+def _heal_box(h, w, cx, cy, r, sx, sy, feather=0.5):
+    """The part of the photo heal() reads and writes (spot and source windows), or None."""
+    R = r * (1 + feather)
+    x0, y0, x1, y1 = _window(h, w, cx, cy, R + 2)
+    ox, oy = int(round(sx - cx)), int(round(sy - cy))
+    a0, b0, a1, b1 = x0 + ox, y0 + oy, x1 + ox, y1 + oy
+    if a0 < 0 or b0 < 0 or a1 > w or b1 > h:
+        dx = -a0 if a0 < 0 else (w - a1 if a1 > w else 0)
+        dy = -b0 if b0 < 0 else (h - b1 if b1 > h else 0)
+        a0, a1, b0, b1 = a0 + dx, a1 + dx, b0 + dy, b1 + dy
+        if a0 < 0 or b0 < 0 or a1 > w or b1 > h:
+            return None
+    return min(x0, a0), min(y0, b0), max(x1, a1), max(y1, b1)
+
+
 def apply_spots(img, spots, ref, dust_spots=(), dust_min=0.004):
     """Return a copy of img (uint8/uint16/float RGB) with the spots removed.
     spots: [{"x","y" (pixels from the centre), "r" (pixels), "kind",
     "sx","sy" (source, from the centre)}] made on a photo of size ref=(W, H).
-    dust_spots: [(x, y, r[, strength])] in this image's own pixels (from a dust map)."""
+    dust_spots: [(x, y, r[, strength])] in this image's own pixels (from a dust map).
+    Only the windows around the spots are worked on (in floating point)."""
     if not spots and not dust_spots:
         return img
     h, w = img.shape[:2]
     dtype = img.dtype
-    out = _f32(img).copy() if dtype != np.float32 else img.copy()
+    out = img.copy()
+
+    def on(box, fn):
+        x0, y0, x1, y1 = box
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            return
+        if dtype == np.float32:
+            fn(out[y0:y1, x0:x1], x0, y0)                # a view: changed in place
+        else:
+            sub = _f32(out[y0:y1, x0:x1])
+            fn(sub, x0, y0)
+            out[y0:y1, x0:x1] = _back(sub, dtype)
+
     for sp in dust_spots:
         x, y, r = sp[:3]
         # a dust map spot: no stronger than about twice as dark as the map measured it
         cap = min(0.85, 2.0 * float(sp[3]) + 0.01) if len(sp) > 3 and sp[3] else 0.85
         if 0 <= x < w and 0 <= y < h:
-            dust(out, float(x), float(y), max(1.0, float(r)), min_strength=dust_min, max_strength=cap)
+            x, y, r = float(x), float(y), max(1.0, float(r))
+            on(_window(h, w, x, y, r * 1.5 * 1.6 + 3),
+               lambda f, x0, y0, x=x, y=y, r=r, cap=cap: dust(f, x - x0, y - y0, r, min_strength=dust_min,
+                                                               max_strength=cap))
     for s in spots or []:
         p = place(s.get("x", 0), s.get("y", 0), ref or (w, h), w, h)
         if p is None:
@@ -269,13 +363,18 @@ def apply_spots(img, spots, ref, dust_spots=(), dust_min=0.004):
         r = max(1.0, float(s.get("r", 10)) * k)
         kind = s.get("kind", "heal")
         if kind == "dust":
-            dust(out, cx, cy, r)
+            on(_window(h, w, cx, cy, r * 1.5 * 1.6 + 3),
+               lambda f, x0, y0, cx=cx, cy=cy, r=r: dust(f, cx - x0, cy - y0, r))
             continue
         q = place(s.get("sx", s.get("x", 0) + 3 * s.get("r", 10)), s.get("sy", s.get("y", 0)), ref or (w, h), w, h)
         if q is None:
             continue
-        heal(out, cx, cy, r, q[0], q[1], clone=(kind == "clone"))
-    return _back(out, dtype) if dtype != np.float32 else out
+        box = _heal_box(h, w, cx, cy, r, q[0], q[1])
+        if box is None:
+            continue
+        on(box, lambda f, x0, y0, cx=cx, cy=cy, r=r, q=q: heal(f, cx - x0, cy - y0, r, q[0] - x0, q[1] - y0,
+                                                               clone=(kind == "clone")))
+    return out
 
 
 # ================================================================ dust maps
@@ -713,17 +812,26 @@ def op_noise_reduction(img, luminance=0.0, color=0.0, scale=1.0, model=None):
         gains = _band_gains(use) if sig_y is not None else None
         prev = y
         out = np.zeros_like(y)
+        sig2 = sig_y * sig_y if sig_y is not None else None
+        b2, tmp = np.empty_like(y), np.empty_like(y)
         n = 0
         for k, sg in enumerate(sigmas):
             if sg < 0.35:
                 continue
             g = cv2.GaussianBlur(y, (0, 0), sg)
             band = prev - g
-            if sig_y is not None:
-                t = (5.0 * luminance / 100.0) * sig_y * gains[n]
+            # out += band * band^2 / (band^2 + t^2): kept to bands no stronger than the noise
+            np.multiply(band, band, out=b2)
+            if sig2 is not None:
+                np.multiply(sig2, float(((5.0 * luminance / 100.0) * gains[n]) ** 2), out=tmp)
+                np.add(tmp, b2, out=tmp)
             else:
                 t = 0.045 * (luminance / 100.0) ** 1.3 * (0.55 ** k)
-            out += band * (band * band / (band * band + t * t + 1e-12))
+                np.add(b2, float(t * t), out=tmp)
+            tmp += 1e-12
+            np.divide(b2, tmp, out=tmp)
+            tmp *= band
+            out += tmp
             prev = g
             n += 1
         y = out + prev
@@ -731,8 +839,8 @@ def op_noise_reduction(img, luminance=0.0, color=0.0, scale=1.0, model=None):
     if color > 0:
         r = max(1.0, (1.0 + 6.0 * color / 100.0) * scale)
         eps = 1e-4 if sig_c is None else max(1e-6, (3.0 * color / 100.0 * sig_c) ** 2)
-        for c in (1, 2):
-            ycc[..., c] = guided_filter(y, np.ascontiguousarray(ycc[..., c]), r, eps)
+        cr, cb = guided_filter(y, [np.ascontiguousarray(ycc[..., 1]), np.ascontiguousarray(ycc[..., 2])], r, eps)
+        ycc[..., 1], ycc[..., 2] = cr, cb
     return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1).astype(np.float32)
 
 
@@ -820,10 +928,10 @@ def detail_margin(s, full_width, scale):
         return int(9 * max(1.0, float(s.get("radius", 1))) * scale) + 6
     if op == "local_contrast":
         r = 0.012 * full_width * scale if s.get("clarity") else 0.0018 * full_width * scale
-        return int(3 * r) + 4
+        return int(3 * r) + 3 * guided_step(r) + 4
     if op == "dehaze":
         p = max(1, int(round(0.01 * full_width * scale)))
-        return 10 * p + 4
+        return 10 * p + 3 * guided_step(4 * p) + 4
     return 0
 
 

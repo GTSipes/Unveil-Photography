@@ -1164,6 +1164,104 @@ def _():
         app.processEvents()
 
 
+@check("speed: export bands match the whole photo exactly, fast filters stay close to exact")
+def _():
+    import ir_retouch as RT
+    src = scene(1500, 1000, 21)
+    p = dict(C.default_params(), nr_lum=40, nr_color=40, sharpen=50, clarity=30, texture=20, dehaze=25,
+             tone_curve="sigmoid", teq=[0.5, 0.3, 0, 0, -0.3, -0.5, 0])
+    p["local"] = [dict(shapes=[dict(kind="ellipse", cx=0, cy=0, rx=300, ry=200)], exposure=0.5, clarity=20, on=True)]
+    steps = C.build_steps(p, [], 1.0)
+    ctx = C.measure(steps, cv2.resize(C.to_float(src), (900, 600), interpolation=cv2.INTER_AREA), 1500,
+                    C.mask_context(p, 1500, 1000))
+    whole = C.run_steps(C.to_float(src), steps, dict(ctx, scale=1.0, full_width=1500, origin=(0, 0)))
+    for rows, wk in ((130, 1), (97, 3), (1000, 2)):          # small bands, odd sizes, in parallel
+        out = C.render_full(src, steps, ctx, rows=rows, workers=wk)
+        assert np.abs(out - whole).max() == 0, f"bands of {rows} rows differ"
+    y = RT.luma(C.to_float(src)).astype(np.float32)
+    for r, eps in ((40, 0.008), (120, 1e-3)):                # hard-edged test picture: the worst case
+        ex = RT.guided_filter(y, y, r, eps, exact=True)
+        fa = RT.guided_filter(y, y, r, eps)
+        d = np.abs(ex - fa)
+        assert RT.guided_step(r) > 1 and d.mean() < 0.003 and d.max() < 0.07, f"r {r}: {d.mean():.4f} {d.max():.3f}"
+    # spots: only their windows are worked on, same result as working on the whole photo in floating point
+    f = C.to_float(src)
+    spots = [dict(x=-200, y=-100, r=25, kind="heal", sx=-120, sy=-100), dict(x=740, y=490, r=30, kind="clone",
+             sx=600, sy=400), dict(x=0, y=0, r=20, kind="dust")]
+    a = RT.apply_spots(f, spots, (1500, 1000), [(100.0, 100.0, 8.0, 0.1)])
+    assert a is not f and np.abs(a - f).max() > 0.01 and np.array_equal(f, C.to_float(src))
+    b = RT.apply_spots((f * 65535 + 0.5).astype(np.uint16), spots, (1500, 1000), [(100.0, 100.0, 8.0, 0.1)])
+    assert b.dtype == np.uint16 and np.abs(C.to_float(b) - a).mean() < 1e-4
+
+
+@check("develop tab: spots and crop reuse the lens-corrected photo and noise model, newest change only (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+    from unveil import develop_tab as DTB
+
+    def wait(cond, secs=30):
+        t = time.time()
+        while time.time() - t < secs:
+            app.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+    d = TMP / "devtab4"
+    d.mkdir(exist_ok=True)
+    f = d / "PREP_01.png"
+    cv2.imwrite(str(f), cv2.cvtColor(scene(900, 600, 17), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    calls = {"noise": 0, "prepare": 0}
+    real_noise, real_prepare = DTB.LN.noise_model, DTB.C.prepare
+
+    def noise(*a, **k):
+        calls["noise"] += 1
+        return real_noise(*a, **k)
+
+    def prepare(*a, **k):
+        calls["prepare"] += 1
+        return real_prepare(*a, **k)
+    try:
+        dv = w.develop
+        dv.load(f)
+        assert wait(lambda: not dv.loading and dv.base is not None)
+        DTB.LN.noise_model, DTB.C.prepare = noise, prepare
+        lc = dv.base_lc
+        ver = dv.src_ver
+        dv.params["spots"] = [dict(x=10, y=10, r=12, kind="heal", sx=60, sy=10)]
+        dv.params["spots_ref"] = [900, 600]
+        dv._reprep()
+        assert wait(lambda: dv.src_ver > ver)
+        assert calls["noise"] == 0 and dv.base_lc is lc, "a spot must not redo the lens stage or the noise model"
+        # several quick changes: only the newest is worked out to the end
+        ver = dv.src_ver
+        calls["prepare"] = 0
+        for a in (0.5, 1.0, 1.5, 2.0, 2.5):
+            dv.params["angle"] = a
+            dv._reprep()
+        assert wait(lambda: dv.src_ver > ver and not dv._prep_busy)
+        assert calls["prepare"] <= 2, f"{calls['prepare']} prepares for 5 quick changes"
+        assert dv.src.shape[:2] != (600, 900) or dv.params["angle"] == 2.5
+        # a camera setting does redo it
+        ver = dv.src_ver
+        dv.params["auto_dust"] = not dv.params.get("auto_dust")
+        dv._reprep()
+        assert wait(lambda: dv.src_ver > ver)
+        assert calls["noise"] == 1
+    finally:
+        DTB.LN.noise_model, DTB.C.prepare = real_noise, real_prepare
+        w.develop.flush_settings()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

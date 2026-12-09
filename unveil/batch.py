@@ -137,14 +137,15 @@ def render(base, params, action_steps, src, headroom=1.0, meta=None, dust=None, 
     if dust is None:
         dust = DM.spots_for(base, src) if params.get("auto_dust") else []
     ex = extras if extras is not None else LN.prepare_extras(params, meta)
-    work = C.prepare(base, params, dust, ex)
+    stages = {}
+    work = C.prepare(base, params, dust, ex, stages)
     steps = C.build_steps(params, action_steps, headroom)
     h, w = work.shape[:2]
     s = min(1.0, 900 / max(w, h))
     analysis = C.to_float(cv2.resize(work, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA))
     ctx = C.measure(steps, analysis, w, C.mask_context(params, base.shape[1], base.shape[0], ex.get("focal35")))
     if params.get("nr_lum") or params.get("nr_color"):
-        ctx["nlf"] = LN.noise_model(work, meta)
+        ctx["nlf"] = LN.noise_model(stages.get("lens", work), meta)   # measured before spots and crop, as Develop
     return C.render_full(work, steps, ctx, progress=progress)
 
 

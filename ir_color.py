@@ -31,11 +31,15 @@ _N = 16384
 _X = np.linspace(0.0, 1.0, _N, dtype=np.float32)
 _TO_LIN = np.where(_X < 0.081, _X / 4.5, np.power((_X + 0.099) / 1.099, 1 / 0.45)).astype(np.float32)
 _TO_GAM = np.where(_X < 0.018, 4.5 * _X, 1.099 * np.power(_X, 0.45) - 0.099).astype(np.float32)
+_TO_LIN = np.concatenate([_TO_LIN, np.full(65536 - _N, _TO_LIN[-1], np.float32)])   # positions past 1: white
+_TO_GAM = np.concatenate([_TO_GAM, np.full(65536 - _N, _TO_GAM[-1], np.float32)])
 
 
 def _lut(img, table):
-    idx = np.clip(img * (_N - 1) + 0.5, 0, _N - 1).astype(np.int32)
-    return table[idx]
+    # values -> 16-bit table positions in one rounding, clipping pass (below 0 -> 0,
+    # NaN -> 0, above 1 -> the last entry: the table is padded to 65536)
+    idx = cv2.multiply(np.asarray(img, np.float32), float(_N - 1), dtype=cv2.CV_16U)
+    return table.take(idx)
 
 
 def to_linear(img):
@@ -975,21 +979,26 @@ def _apply_tables(img, group, ctx):
     return out
 
 
-def run_steps(img, steps, ctx):
-    out = np.ascontiguousarray(img, np.float32)
-    group = []
-    for i, s in enumerate(steps):
-        if _is_pointwise(s, ctx, i):
-            group.append((i, s))
-            continue
+def run_steps(img, steps, ctx, lo=0, hi=None):
+    """Apply steps[lo:hi] (default all) to img; steps keep their real positions
+    (automatic steps look up their measured values by position)."""
+    import ir_retouch as R
+    with R.grid_origin(ctx.get("origin")):
+        out = np.ascontiguousarray(img, np.float32)
+        group = []
+        for i in range(lo, len(steps) if hi is None else hi):
+            s = steps[i]
+            if _is_pointwise(s, ctx, i):
+                group.append((i, s))
+                continue
+            if group:
+                out = _apply_tables(out, group, ctx) if len(group) > 1 or out.size > 3 * _TN else \
+                    run_step(out, group[0][1], ctx, group[0][0])
+                group = []
+            out = run_step(out, s, ctx, i)
         if group:
-            out = _apply_tables(out, group, ctx) if len(group) > 1 or out.size > 3 * _TN else \
-                run_step(out, group[0][1], ctx, group[0][0])
-            group = []
-        out = run_step(out, s, ctx, i)
-    if group:
-        out = _apply_tables(out, group, ctx)
-    return out
+            out = _apply_tables(out, group, ctx)
+        return out
 
 
 def measure(steps, analysis_img, full_width, extra=None):
@@ -1012,39 +1021,75 @@ AUTO_OPS = ("auto_levels", "eir", "dehaze", "local")      # steps whose values a
 RENDER_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))   # strips coloured at once (memory: ~0.5 GB each)
 
 
-def render_full(src_u, steps, ctx, rows=640, progress=None, workers=None):
-    """Apply the recipe to the whole full-resolution photo, in strips (several at
-    once on multi-core computers; each strip is independent, so the result is the same)."""
+BAND_PIXELS = 14_000_000           # pixels worked on at once per band (~65 bytes each while a step runs)
+
+
+def render_full(src_u, steps, ctx, rows=None, progress=None, workers=None):
+    """Apply the recipe to the whole full-resolution photo, one step at a time. Each
+    step is split into bands that only need that step's own margin (several bands at
+    once on multi-core computers); every band is worked out exactly as on the whole
+    photo, so the result doesn't depend on the bands. Per-pixel steps in a row run as
+    one lookup table, as in run_steps. rows: most rows per band (default from BAND_PIXELS)."""
     h, w = src_u.shape[:2]
-    margin = step_margin(steps, w, 1.0)
-    out = np.empty((h, w, 3), np.float32)
     c = dict(ctx, scale=1.0, full_width=w)
-    bands = [(y0, min(h, y0 + rows)) for y0 in range(0, h, rows)]
-
-    def strip(band):
-        y0, y1 = band
-        a, b = max(0, y0 - margin), min(h, y1 + margin)
-        part = run_steps(to_float(src_u[a:b]), steps, dict(c, origin=(0, a)))
-        out[y0:y1] = part[y0 - a:y0 - a + (y1 - y0)]
-        return y1
-
+    stats = c.setdefault("stats", {})
     workers = RENDER_WORKERS if workers is None else max(1, workers)
-    unmeasured = any(s.get("op") in AUTO_OPS and i not in c.get("stats", {})
-                     for i, s in enumerate(steps))
-    if unmeasured:                 # automatic steps would measure on the first strip: keep one at a time
-        workers = 1
-    if workers == 1 or len(bands) == 1:
-        for band in bands:
-            y1 = strip(band)
-            if progress:
-                progress(y1 / h)
-        return out
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(min(workers, len(bands)), thread_name_prefix="render") as pool:
-        for i, _ in enumerate(pool.map(strip, bands)):
-            if progress:
-                progress(bands[i][1] / h)
-    return out
+    cap = max(64, int(rows) if rows else BAND_PIXELS // max(w, 1))
+    units = []                         # (lo, hi): a run of per-pixel steps, or one step
+    i, n = 0, len(steps)
+    while i < n:
+        j = i + 1
+        if _is_pointwise(steps[i], c, i):
+            while j < n and _is_pointwise(steps[j], c, j):
+                j += 1
+        units.append((i, j))
+        i = j
+    cur = to_float(src_u)
+    if not units:
+        return cur
+    pool = None
+    if workers > 1 and h >= 512:
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(workers, thread_name_prefix="render")
+    try:
+        for k, (lo, hi) in enumerate(units):
+            s0 = steps[lo]
+            # an automatic step not measured yet measures on what it's given: give it the whole photo
+            whole = any(steps[t].get("op") in AUTO_OPS and t not in stats for t in range(lo, hi))
+            m = 0 if hi - lo > 1 or _is_pointwise(s0, c, lo) else step_margin([s0], w, 1.0)
+            if whole:
+                bands = [(0, h)]
+            else:
+                nb = 1                         # fewest bands that fit (edge bands have a margin on one side)
+                while nb < h // 32 and -(-h // nb) + m * min(2, nb - 1) > cap:
+                    nb += 1
+                if pool is not None and nb < workers and h // workers >= max(256, m):
+                    nb = workers
+                step_rows = -(-h // nb)
+                bands = [(y0, min(h, y0 + step_rows)) for y0 in range(0, h, step_rows)]
+            nxt = np.empty((h, w, 3), np.float32)
+
+            def band(b, lo=lo, hi=hi, m=m, src=cur, dst=nxt):
+                y0, y1 = b
+                a0, a1 = max(0, y0 - m), min(h, y1 + m)
+                part = run_steps(src[a0:a1], steps, dict(c, origin=(0, a0)), lo, hi)
+                dst[y0:y1] = part[y0 - a0:y1 - a0]
+                return y1 - y0
+
+            done = 0
+            if pool is None or len(bands) == 1:
+                results = map(band, bands)
+            else:
+                results = pool.map(band, bands)
+            for r in results:
+                done += r
+                if progress:
+                    progress((k + done / h) / len(units))
+            cur = nxt
+    finally:
+        if pool is not None:
+            pool.shutdown()
+    return cur
 
 
 def save_result(path, img, src_path=None, quality=95):
@@ -1742,14 +1787,16 @@ def load_look(path):
 
 
 # ============================================================ retouch + geometry
-def prepare(img, params, dust_spots=(), pre=None, stages=None):
+def prepare(img, params, dust_spots=(), pre=None, stages=None, lens_stage=None):
     """The photo the recipe works on, in this order (as darktable): sensor dust removed
     (dust map, sensor positions), flat field / lens vignetting, lens distortion and
     colour fringing, spots, then straightened, tilted and cropped (ir_retouch / ir_lens).
     pre: {"lens": ir_lens.Correction or None, "flat": flat-field map or None,
     "focal35": 35 mm equivalent focal length}. Manual spots, masks and the crop are
     left out on a photo the other way round or another shape than the one they were
-    made on (e.g. settings pasted from a landscape photo onto a portrait one)."""
+    made on (e.g. settings pasted from a landscape photo onto a portrait one).
+    lens_stage: img already through dust, flat field and lens (kept from an earlier
+    call with the same camera settings): only spots and geometry are done."""
     import ir_retouch as R
     p = merge_params(params)
     pre = pre or {}
@@ -1758,13 +1805,16 @@ def prepare(img, params, dust_spots=(), pre=None, stages=None):
     same_shape = R.place(0, 0, ref, w, h) is not None
     spots = p.get("spots") if same_shape else []
     out = img
-    if dust_spots:
-        out = R.apply_spots(out, [], ref, dust_spots)
-    if pre.get("flat") is not None:
-        import ir_lens as L
-        out = L.apply_flat(out, pre["flat"], float(p.get("flat_strength", 100)) / 100)
-    if pre.get("lens") is not None:
-        out = pre["lens"].apply(out)
+    if lens_stage is not None:
+        out = lens_stage
+    else:
+        if dust_spots:
+            out = R.apply_spots(out, [], ref, dust_spots)
+        if pre.get("flat") is not None:
+            import ir_lens as L
+            out = L.apply_flat(out, pre["flat"], float(p.get("flat_strength", 100)) / 100)
+        if pre.get("lens") is not None:
+            out = pre["lens"].apply(out)
     if stages is not None:
         stages["lens"] = out          # dust, flat field and lens done; spots and geometry not yet
     if spots:

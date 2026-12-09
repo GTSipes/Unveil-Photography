@@ -121,6 +121,9 @@ def teq_gain(ev_mask, zones):
     return num / den
 
 
+_TEQ_X = np.linspace(-16.0, 8.0, 8193, dtype=np.float32)   # EV, same for every region
+
+
 def tone_equalizer(lin, zones, smoothing=50.0, detail=50.0, full_width=1000, scale=1.0):
     """Brighten / darken by brightness zone. The zone of each pixel comes from an
     edge-aware blurred copy (guided filter in log space), so an area's local contrast
@@ -133,13 +136,13 @@ def tone_equalizer(lin, zones, smoothing=50.0, detail=50.0, full_width=1000, sca
     r = max(1.0, (0.002 + 0.03 * smoothing / 100.0) * full_width * scale)
     eps = (0.05 + 2.0 * (1 - detail / 100.0)) ** 2
     mask = R.guided_filter(L, L, r, eps)
-    g = teq_gain(mask, zones)
+    g = np.interp(mask, _TEQ_X, teq_gain(_TEQ_X, zones)).astype(np.float32)   # the gain is smooth: a table is exact
     return (lin * np.exp2(g)[..., None]).astype(np.float32)
 
 
 def teq_margin(full_width, scale, smoothing):
     r = max(1.0, (0.002 + 0.03 * smoothing / 100.0) * full_width * scale)
-    return int(2.5 * r) + 4
+    return int(2.5 * r) + 3 * _R().guided_step(r) + 4
 
 
 def op_scene(img, gains=(1, 1, 1), ev=0.0, curve="clip", contrast=1.0, white=4.0, preserve=100.0,
@@ -327,10 +330,13 @@ def local_margin(adjustments, full_width, scale):
     m = 0
     for a in adjustments or []:
         r = 0
+        R = _R()
         if a.get("clarity"):
-            r = max(r, 3 * 0.012 * full_width * scale)
+            rc = 0.012 * full_width * scale
+            r = max(r, 3 * rc + 3 * R.guided_step(rc))
         if a.get("dehaze"):
-            r = max(r, 10 * max(1, round(0.01 * full_width * scale)))
+            p = max(1, round(0.01 * full_width * scale))
+            r = max(r, 10 * p + 3 * R.guided_step(4 * p))
         if a.get("sharpness"):
             r = max(r, 9 * scale + 6)
         r += 3 * float(a.get("mask_blur", 0)) * scale

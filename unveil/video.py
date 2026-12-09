@@ -126,7 +126,7 @@ def analysis_strip(path, samples=SAMPLES):
 
 def colour_frame(rgb, steps, ctx):
     """One frame with the look (RGB uint8 in, BGR uint8 out, ready for writing)."""
-    out = C.render_full(rgb, steps, ctx, rows=rgb.shape[0])
+    out = C.render_full(rgb, steps, ctx, rows=rgb.shape[0], workers=1)   # frames already run in parallel
     return cv2.cvtColor((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8), cv2.COLOR_RGB2BGR)
 
 
