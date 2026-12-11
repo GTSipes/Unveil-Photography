@@ -1262,6 +1262,41 @@ def _():
         app.processEvents()
 
 
+@check("aerochrome by white balance: foliage to crimson, sky to cyan, clouds white, works without sky")
+def _():
+    import copy as _copy
+    rng = np.random.default_rng(5)
+    lin = np.zeros((300, 400, 3), np.float32)
+    lin[:120] = np.array([0.55, 0.32, 0.27]) * 0.6           # 590nm sky: visible red (peach)
+    lin[120:] = np.array([0.20, 0.36, 0.53]) * 0.9           # foliage: infrared-bright (light cyan)
+    lin[20:60, 40:160] = 0.85                                # a white cloud
+    lin *= rng.uniform(0.85, 1.15, (300, 400, 1)).astype(np.float32)
+    img = C.to_gamma(np.clip(lin, 0, 1))
+    pr = next(p for p in C.BUILTIN_PRESETS if p["name"].startswith("Aerochrome by white balance, crimson"))
+    p = C.merge_params(_copy.deepcopy(pr["params"]))
+    steps = C.build_steps(p, _copy.deepcopy(pr["steps"]))
+    ctx = C.measure(steps, img, 400)
+    out = C.run_steps(img, steps, dict(ctx, scale=1.0, full_width=400, origin=(0, 0)))
+    fol, sky, cloud = out[150:, :].reshape(-1, 3).mean(0), out[80:115, 250:].reshape(-1, 3).mean(0), \
+        out[30:50, 60:140].reshape(-1, 3).mean(0)
+    assert fol[0] > fol[1] + 0.25 and fol[0] > fol[2] + 0.1, f"foliage {fol}"
+    assert sky[2] > sky[0] + 0.1 and sky[1] > sky[0] + 0.05, f"sky {sky}"
+    assert cloud.min() > 0.75 and cloud.max() - cloud.min() < 0.08, f"cloud {cloud}"
+    st = list(ctx["stats"].values())[0]
+    assert st["foliage_found"] > 0.9 and st["sky_found"] > 0.9
+    # foliage only: the filter's usual sky colour stands in, colours stay sensible
+    ctx2 = C.measure(steps, img[150:], 400)
+    out2 = C.run_steps(img[150:], steps, dict(ctx2, scale=1.0, full_width=400, origin=(0, 0)))
+    st2 = list(ctx2["stats"].values())[0]
+    f2 = out2.reshape(-1, 3).mean(0)
+    assert st2["sky_found"] < 0.1 and f2[0] > f2[1] + 0.2 and np.abs(np.asarray(st2["M"])).max() < 12
+    # export in bands matches the whole photo
+    u = (img * 65535 + 0.5).astype(np.uint16)
+    full = C.render_full(u, steps, ctx, rows=70, workers=2)
+    whole = C.run_steps(C.to_float(u), steps, dict(ctx, scale=1.0, full_width=400, origin=(0, 0)))
+    assert np.abs(full - whole).max() == 0
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

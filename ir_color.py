@@ -38,8 +38,9 @@ _TO_GAM = np.concatenate([_TO_GAM, np.full(65536 - _N, _TO_GAM[-1], np.float32)]
 def _lut(img, table):
     # values -> 16-bit table positions in one rounding, clipping pass (below 0 -> 0,
     # NaN -> 0, above 1 -> the last entry: the table is padded to 65536)
-    idx = cv2.multiply(np.asarray(img, np.float32), float(_N - 1), dtype=cv2.CV_16U)
-    return table.take(idx)
+    a = np.asarray(img, np.float32)
+    idx = cv2.multiply(a.reshape(-1, 1) if a.ndim < 2 else a, float(_N - 1), dtype=cv2.CV_16U)
+    return table.take(idx).reshape(a.shape)
 
 
 def to_linear(img):
@@ -844,6 +845,107 @@ def op_eir(img, st, vis=0, ir=2, pct=8.0, lum_pct=50.0, a=0.5, b=1.0, c=0.12, vg
     return np.power(np.clip(out, 0, 1), 1 / 2.2).astype(np.float32)
 
 
+# ------------------------------------------------- Aerochrome by white balance
+# The Kolari 550nm / Rob Shea method: white balance until the foliage is deep blue
+# and the sky olive green, then swap red and blue (foliage crimson, sky cyan-teal)
+# and take the colour cast off the clouds (Color Efex "White Neutralizer").
+# A camera white balance can only shift both colours together, so on 590nm files
+# the sky stays pink; here the foliage and sky colours are measured on each photo
+# and a 3x3 colour matrix (like a DNG camera profile) sends both to their targets.
+#   foliage: the most infrared-bright of the brighter pixels (lowest red/blue)
+#   sky:     the most visible-red pixels (highest red/blue); when the photo has no
+#            sky (too close to the foliage) the filter's usual sky colour is used,
+#            and when it has no foliage the filter's usual foliage colour.
+# AERO_F0 / AERO_OFF: foliage colour and sky-minus-foliage (log RGB) on the D90 with
+# RAW white balance "LifePixel Super Color 590nm" (DSC_0791, 0813, 0824).
+AERO_LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
+AERO_F0 = (0.62, 1.05, 1.55)
+AERO_OFF = (0.82, -0.18, -0.72)
+AERO_DEFAULT = {"foliage": (0.36, 0.13, 0.82), "sky": (0.70, 0.66, 0.32), "pct": 8.0, "fit": 0.15,
+                "whites": 1.0, "f0": AERO_F0, "off": AERO_OFF}
+
+
+def _aero_args(s):
+    return {k: s.get(k, v) for k, v in AERO_DEFAULT.items()}
+
+
+def _aero_norm(c):
+    c = np.asarray(c, np.float64)
+    return c / max(float(c @ AERO_LUMA), 1e-6)
+
+
+def _ss(x, a, b):
+    t = min(max((x - a) / (b - a), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def aero_stats(img, foliage=AERO_DEFAULT["foliage"], sky=AERO_DEFAULT["sky"], pct=8.0, fit=0.15, whites=1.0,
+               f0=AERO_F0, off=AERO_OFF):
+    """Measure the foliage and sky colours and fit the colour matrix, on the small
+    analysis copy (so preview and export match)."""
+    x = to_linear(np.clip(np.asarray(img, np.float32), 0, 1)).reshape(-1, 3).astype(np.float64)
+    lum = x @ AERO_LUMA
+    ok = (x.max(1) < 0.97) & (x.min(1) > 0.003)
+    if ok.sum() < 200:
+        ok = x.max(1) > 0
+    eps = 1e-5
+    lv = np.log(np.maximum(x[:, 0], eps) / np.maximum(x[:, 2], eps))
+
+    def gmean(sel):
+        return _aero_norm(np.exp(np.log(np.maximum(x[sel], eps)).mean(0))) if sel.sum() else None
+    b = ok & (lum >= np.percentile(lum[ok], 40))
+    F = gmean(b & (lv <= np.percentile(lv[b], pct)))
+    m = ok & (lum >= np.percentile(lum[ok], 15))
+    S = gmean(m & (lv >= np.percentile(lv[m], 100 - pct)))
+    F0 = _aero_norm(f0)
+    if F is None:
+        F = F0
+    cf = _ss(-float(np.log(F[0] / F[2])), 0.0, 0.6)          # clearly infrared-bright foliage?
+    F = _aero_norm(np.exp(cf * np.log(F) + (1 - cf) * np.log(F0)))
+    Sp = _aero_norm(F * np.exp(np.asarray(off, np.float64)))
+    if S is None:
+        S = Sp
+    cs = _ss(float(np.log(S[0] / S[2]) - np.log(F[0] / F[2])), 0.9, 1.25)   # a real sky, far from the foliage?
+    S = _aero_norm(np.exp(cs * np.log(S) + (1 - cs) * np.log(Sp)))
+    tF = _aero_norm(to_linear(np.clip(np.asarray(foliage, np.float32), 0, 1)))
+    tS = _aero_norm(to_linear(np.clip(np.asarray(sky, np.float32), 0, 1)))
+    lam = max(float(fit), 1e-3)
+    D = np.diag(tF / F)                                          # white balance alone (foliage on target)
+    A = np.outer(F, F) + np.outer(S, S) + lam * np.eye(3)
+    M = (np.outer(tF, F) + np.outer(tS, S) + lam * D) @ np.linalg.inv(A)
+    # brightness: the brighter part of the photo by lightness (deep foliage may clip a little in its
+    # strongest channel, as saturated film colours do), not by the strongest channel
+    y = x[ok] @ M.T
+    hi = float(np.clip(np.percentile(y @ AERO_LUMA, 99.0) / 0.55, 0.25, 4.0))
+    return {"M": M.tolist(), "hi": hi, "foliage_found": round(cf, 2), "sky_found": round(cs, 2)}
+
+
+def op_aero(img, st, whites=1.0, **_):
+    img = np.asarray(img, np.float32)
+    x = to_linear(np.clip(img, 0, 1))
+    M = np.asarray(st["M"], np.float32) / np.float32(st["hi"])
+    y = cv2.transform(np.ascontiguousarray(x), M)
+    out = to_gamma(np.clip(y, 0, 1))
+    # where the photo itself is clipped the colours can't be measured: white, as on film
+    top = img.max(2)
+    hl = np.clip((top - 0.92) / 0.06, 0, 1)[..., None]
+    if hl.any():
+        out = out * (1 - hl) + hl * np.maximum(out.max(2, keepdims=True), 0.9)
+    if whites:
+        # take the colour cast off bright, nearly neutral areas (clouds, snow): Kolari's White Neutralizer
+        lm = out.mean(2, keepdims=True)
+        sat = out.max(2, keepdims=True) - out.min(2, keepdims=True)
+        w = np.clip((lm - 0.55) / 0.25, 0, 1) * np.clip(1 - sat / 0.45, 0, 1)
+        # and areas that were bright and neutral in the photo itself (clouds: visible and infrared alike;
+        # foliage is far from neutral there, so it keeps its colour)
+        ln = np.log(np.maximum(x, 1e-4))
+        dist = np.maximum(np.abs(ln[..., 0] - ln[..., 1]), np.abs(ln[..., 2] - ln[..., 1]))[..., None]
+        win = np.clip((img.mean(2, keepdims=True) - 0.6) / 0.2, 0, 1) * np.clip(1 - dist / 0.3, 0, 1)
+        w = np.maximum(w, win) * float(whites)
+        out = out * (1 - w) + np.maximum(lm, img.mean(2, keepdims=True)) * w
+    return out.astype(np.float32)
+
+
 def step_margin(steps, full_width, scale):
     """Extra pixels a crop needs around it (for blur-based steps)."""
     import ir_retouch as R
@@ -908,6 +1010,11 @@ def run_step(img, s, ctx, i):
         if ctx.get("measure") or i not in stats:
             stats[i] = eir_stats(img, **_eir_args(s))
         out = op_eir(img, stats[i], **_eir_args(s))
+    elif op == "aero":
+        stats = ctx.setdefault("stats", {})
+        if ctx.get("measure") or i not in stats:
+            stats[i] = aero_stats(img, **_aero_args(s))
+        out = op_aero(img, stats[i], **_aero_args(s))
     elif op == "glow":
         r = float(s.get("radius", 0.6)) / 100 * ctx.get("full_width", img.shape[1]) * ctx.get("scale", 1.0)
         out = op_glow(img, s.get("amount", 0), r)
@@ -1017,7 +1124,7 @@ def measure(steps, analysis_img, full_width, extra=None):
     return ctx
 
 
-AUTO_OPS = ("auto_levels", "eir", "dehaze", "local")      # steps whose values are measured on the whole photo
+AUTO_OPS = ("auto_levels", "eir", "aero", "dehaze", "local")      # steps whose values are measured on the whole photo
 RENDER_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))   # strips coloured at once (memory: ~0.5 GB each)
 
 
@@ -1152,11 +1259,11 @@ def _steps(*steps):
     return [dict(st) for st in steps]
 
 
-# "filters": which filters a look suits (full, 590, 665, 720, uv, any); the Develop
+# "filters": which filters a look suits (full, 550, 590, 665, 720, uv, any); the Develop
 # tab will use it to list the right looks first.
 BUILTIN_PRESETS = [
     {"name": "Original (no changes)", "params": {}, "filters": ["any"]},
-    {"name": "Red/blue swap + auto levels (LifePixel, Kolari)", "filters": ["590", "665", "720", "full"],
+    {"name": "Red/blue swap + auto levels (LifePixel, Kolari)", "filters": ["550", "590", "665", "720", "full"],
      "about": "The standard false-colour swap: red output = 100% blue, blue output = 100% red, then Auto Levels.",
      "params": {"mixer": SWAP_RB, "auto_levels": True}},
     {"name": "Blue sky, gold foliage - Super Color 590nm (LifePixel)", "filters": ["590"],
@@ -1180,6 +1287,23 @@ BUILTIN_PRESETS = [
                                  [list(RANGE_DEFAULT["Cyans"]), 15, 0, 0]]},
                      {"op": "selective_color", "label": "Selective Color",
                       "adjust": {"Reds": [-40, 15, -10, 0], "Blues": [20, -10, -25, 0]}})},
+    {"name": "Aerochrome by white balance, crimson - 550nm / 590nm (Kolari, Rob Shea)", "filters": ["550", "590"],
+     "about": "The Kolari 550nm (Tiffen Orange 21) method with Rob Shea-style white balance: foliage to deep "
+              "blue and sky to olive green, then the red/blue swap - crimson foliage, cyan-teal sky, white "
+              "clouds. The foliage and sky colours are measured on each photo and a colour matrix puts both "
+              "on target (a white balance alone leaves the sky pink on 590nm files). Photos without sky or "
+              "foliage use the filter's usual colours. Best from a RAW with RAW white balance "
+              "'LifePixel Super Color 590nm'.",
+     "params": {}, "steps": _steps({"op": "aero", "label": "Aerochrome white balance"}, SWAP_STEP)},
+    {"name": "Aerochrome by white balance, magenta - 550nm / 590nm", "filters": ["550", "590"],
+     "about": "As the crimson version, with pinker-magenta foliage (foliage target more violet before the swap).",
+     "params": {}, "steps": _steps({"op": "aero", "label": "Aerochrome white balance (magenta)",
+                                    "foliage": [0.46, 0.12, 0.80]}, SWAP_STEP)},
+    {"name": "Aerochrome by white balance, blue sky - 550nm / 590nm", "filters": ["550", "590"],
+     "about": "As the crimson version, with the sky going to a deeper blue instead of cyan-teal (sky target "
+              "more orange before the swap).",
+     "params": {}, "steps": _steps({"op": "aero", "label": "Aerochrome white balance (blue sky)",
+                                    "sky": [0.80, 0.52, 0.28]}, SWAP_STEP)},
     {"name": "Aerochrome film map - Super Color 590nm", "filters": ["590"],
      "about": "Maps the photo the way Aerochrome film recorded it: infrared to red, visible red to green and "
               "blue. White balance is measured automatically on the most infrared-pure pixels (foliage). "
@@ -1739,6 +1863,10 @@ def describe_step(s):
                (f", {len(s.get('ranges', []))} colour range(s)" if s.get("ranges") else "")
     if op == "auto_levels":
         return f"{lab}: automatic (" + ("each channel" if s.get("per_channel", True) else "contrast only") + ")"
+    if op == "aero":
+        a = _aero_args(s)
+        f = lambda c: "/".join(f"{v * 255:.0f}" for v in c)
+        return f"{lab}: foliage to deep blue ({f(a['foliage'])}), sky to olive ({f(a['sky'])}), measured on each photo"
     if op == "eir":
         a = _eir_args(s)
         src = "green - blue (R72)" if int(a["vis"]) == 1 else "red - blue (Super Color)"

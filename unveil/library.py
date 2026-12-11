@@ -25,6 +25,8 @@ FILTERS = {
     "": ("Not tagged", None, None),
     "none": ("No filter (visible light)", "As shot (camera)", "any"),
     "vis": ("Visible bandpass / hot mirror", "As shot (camera)", "any"),
+    # 550nm: no D90 white balance measured yet; the 590nm one is the nearest (both orange long-pass)
+    "550": ("Kolari 550nm / Tiffen Orange 21", "LifePixel Super Color 590nm", "550"),
     "590": ("Super Color 590nm", "LifePixel Super Color 590nm", "590"),
     "665": ("665nm", "As shot (camera)", "665"),
     "720": ("Hoya R72 / 720nm", "Hoya R72 infrared", "720"),
