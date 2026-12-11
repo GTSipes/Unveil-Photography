@@ -377,6 +377,13 @@ def setup_app_log():
                 f.unlink()
             except OSError:
                 pass
+        keep = {f.stem for f in old[-14:]}
+        for f in d.glob("app_*.crash.txt"):         # crash records of sessions no longer kept,
+            try:                                    # and empty ones (nothing went wrong)
+                if f.name[:-len(".crash.txt")] not in keep or f.stat().st_size == 0:
+                    f.unlink()
+            except OSError:
+                pass
         path = d / f"app_{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
         lg = logging.getLogger("ir_hotpixel_app")
         lg.setLevel(logging.DEBUG)
@@ -439,8 +446,12 @@ def start_freeze_watchdog(main_thread_id, limit=3.0):
 
     def run():
         reported = False
+        n = 0
         while True:
             time.sleep(0.5)
+            n += 1
+            if n % 20 == 0:
+                _check_crash_file()
             beat = APP_LOG.get("beat", 0.0)
             if not beat:
                 continue
@@ -454,6 +465,43 @@ def start_freeze_watchdog(main_thread_id, limit=3.0):
                 alog("Window responding again", "warning")
                 reported = False
     threading.Thread(target=run, name="freeze-watchdog", daemon=True).start()
+
+
+CRASH_FILE_LIMIT = 256 * 1024
+
+
+def _check_crash_file():
+    """Windows reports some harmless internal exceptions (code 0x8001010e, e.g. from
+    accessibility tools or drag and drop) as 'fatal' to the crash recorder, which then
+    writes every thread's stack each time - thousands of times, megabytes of text and
+    a slower program. If the record grows past 256 KB with nothing but those, turn the
+    recorder off for this session and say so in the log."""
+    fh = APP_LOG.get("fault_fh")
+    if not fh or fh.closed or APP_LOG.get("fault_off"):
+        return
+    try:
+        size = os.path.getsize(fh.name)
+        if size < CRASH_FILE_LIMIT:
+            return
+        with open(fh.name, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        codes = {c.lower().replace("code ", "") for c in re.findall(
+            r"(?:Windows )?[Ff]atal (?:exception|Python error): (code 0x[0-9a-fA-F]{8}|access violation|"
+            r"stack overflow|in page error|illegal instruction|int divide by zero|Segmentation fault|Aborted)",
+            text)}
+        harmless = {"0x8001010e", "0x80010108", "0x8001010d"}
+        import faulthandler
+        if codes and codes <= harmless:
+            faulthandler.disable()
+            APP_LOG["fault_off"] = True
+            fh.close()
+            with open(fh.name, "w", encoding="utf-8") as f:
+                f.write(f"(crash recorder switched off: only harmless Windows notices {sorted(codes)} "
+                        f"were being reported, {size // 1024} KB of them)\n")
+            alog(f"Crash recorder off for this session: {size // 1024} KB of harmless Windows notices "
+                 f"({', '.join(sorted(codes))})", "warning")
+    except Exception:
+        pass
 
 
 def prevent_no_disk_prompts():

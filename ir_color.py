@@ -152,6 +152,26 @@ def orient(img, o):
     return img
 
 
+def to_u16(img):
+    """Float RGB (0-1) -> uint16, rounded, in bands on a few threads (no big temporaries)."""
+    img = np.asarray(img, np.float32)
+    out = np.empty(img.shape, np.uint16)
+    h = img.shape[0]
+
+    def band(y):
+        t = np.multiply(img[y:y + 256], np.float32(65535), dtype=np.float32)
+        np.clip(t, 0, 65535, out=t)
+        t += 0.5
+        out[y:y + 256] = t
+    if h > 512:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(band, range(0, h, 256)))
+    else:
+        band(0) if h <= 256 else [band(y) for y in range(0, h, 256)]
+    return out
+
+
 def to_float(img):
     if img.dtype == np.uint8:
         return img.astype(np.float32) * (1 / 255)
@@ -1277,8 +1297,16 @@ def save_result(path, img, src_path=None, quality=95):
     # written under a temporary name and renamed when complete, so an interrupted
     # save never leaves a half-written photo under the real name
     tmp = path.with_name(path.stem + ".part" + path.suffix)
-    if ext in (".tif", ".tiff", ".png"):
-        data = (np.clip(img, 0, 1) * 65535 + 0.5).astype(np.uint16)
+    if ext in (".tif", ".tiff"):
+        import ir_tiff                              # Deflate on several threads: smaller and quicker
+        data = to_u16(img)
+        try:
+            ir_tiff.write_rgb16(tmp, data)
+            ok = True
+        except OSError:
+            ok = False
+    elif ext == ".png":
+        data = to_u16(img)
         ok = cv2.imwrite(str(tmp), cv2.cvtColor(data, cv2.COLOR_RGB2BGR))
     else:
         data = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)

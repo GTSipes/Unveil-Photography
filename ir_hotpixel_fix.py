@@ -159,6 +159,10 @@ def _save_rgb_direct(path, rgb, info, quality):
     if rgb.dtype == np.uint16:
         if ext in (".jpg", ".jpeg"):
             rgb = (rgb >> 8).astype(np.uint8)
+        elif ext in (".tif", ".tiff"):
+            import ir_tiff                          # Deflate on several threads: smaller and quicker
+            ir_tiff.write_rgb16(path, rgb)
+            return
         else:
             cv2.imwrite(str(path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             return
@@ -177,11 +181,21 @@ def _no_window():
     return {}
 
 
+_EXIFTOOL = []
+
+
+def _exiftool():
+    """exiftool's path (looked up once: searching PATH for every photo is slow on Windows)."""
+    if not _EXIFTOOL:
+        _EXIFTOOL.append(shutil.which("exiftool"))
+    return _EXIFTOOL[0]
+
+
 def copy_metadata(src, dst, keep_orientation=False):
     """Copy EXIF etc. from the RAW file to the output if exiftool exists.
     Rendered outputs are already rotated, so their orientation tag is cleared;
     DNG outputs keep it (the raw data is stored unrotated)."""
-    exe = shutil.which("exiftool")
+    exe = _exiftool()
     if not exe:
         return False
     extra = []
@@ -310,11 +324,16 @@ _XYZ_SRGB = np.array([[0.412453, 0.357580, 0.180423],
 _LUT = {}
 
 
-def _bt709_lut():
+def _bt709_lut(bps=None):
+    """BT.709 curve as a 16-bit lookup table: float (bps None), or straight to the
+    output's 8- or 16-bit values (rounded), which saves two passes over the photo."""
     if "bt709" not in _LUT:
         x = np.arange(65536, dtype=np.float64) / 65535
         _LUT["bt709"] = np.where(x < 0.018, 4.5 * x, 1.099 * np.power(x, 1 / 2.222) - 0.099).astype(np.float32)
-    return _LUT["bt709"]
+        f = _LUT["bt709"].astype(np.float64)
+        _LUT[8] = (f * 255 + 0.5).astype(np.uint8)
+        _LUT[16] = (f * 65535 + 0.5).astype(np.uint16)
+    return _LUT["bt709"] if bps is None else _LUT[8 if bps == 8 else 16]
 
 
 def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0):
@@ -329,11 +348,16 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0)
     code = _CV_BAYER.get(pattern)
     if code is None:
         raise RuntimeError(f"unsupported CFA pattern {pattern}")
-    black = np.asarray(raw.black_level_per_channel, np.float32)[cols]          # per photosite
+    levels = np.asarray(raw.black_level_per_channel, np.float32)
     white = float(raw.white_level)
-    lin = np.clip((vis.astype(np.float32) - black) / max(white - black.max(), 1.0), 0, 1)
-    u16 = cv2.copyMakeBorder((lin * 65535 + 0.5).astype(np.uint16), 4, 4, 4, 4, cv2.BORDER_REFLECT_101)
-    rgb = cv2.cvtColor(u16, code)[4:-4, 4:-4].astype(np.float32) / 65535   # padding avoids bright edges
+    scale = 65535.0 / max(white - float(levels.max()), 1.0)
+    # black level off and scaled to 16 bits (OpenCV rounds and clips to 0..65535 itself)
+    if np.all(levels == levels[0]):
+        u16 = cv2.subtract(vis.astype(np.float32), float(levels[0]))
+    else:
+        u16 = cv2.subtract(vis.astype(np.float32), levels[cols])               # per photosite
+    u16 = cv2.multiply(u16, scale, dtype=cv2.CV_16U)
+    u16 = cv2.copyMakeBorder(u16, 4, 4, 4, 4, cv2.BORDER_REFLECT_101)       # padding avoids bright edges
 
     if wb is not None:                                    # chosen white balance (R, G, B multipliers)
         wb = np.asarray(wb, np.float64)[:3]
@@ -341,11 +365,11 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0)
         wb = np.asarray(raw.camera_whitebalance, np.float64)[:3]                # R, G, B as shot
     if not np.all(wb > 0):
         wb = np.asarray(raw.daylight_whitebalance, np.float64)[:3]
-    if np.all(wb > 0):
-        rgb *= (wb / wb.min()).astype(np.float32)                              # as LibRaw: smallest = 1
-    if headroom != 1.0:                    # keep colours white balance pushed above white (Develop's tone curve)
-        rgb /= float(headroom)
-    rgb = np.clip(rgb, 0, 1)
+    gain = wb / wb.min() if np.all(wb > 0) else np.ones(3)                    # as LibRaw: smallest = 1
+    # headroom: keep colours white balance pushed above white (Develop's tone curve)
+    gain = gain / (65535.0 * float(headroom))
+    rgb = cv2.multiply(cv2.cvtColor(u16, code)[4:-4, 4:-4], (*gain.tolist(), 0.0), dtype=cv2.CV_32F)
+    np.clip(rgb, 0, 1, out=rgb)
 
     cam_xyz = np.asarray(raw.rgb_xyz_matrix, np.float64)[:3, :3]
     if np.abs(cam_xyz).sum() > 0:
@@ -357,9 +381,9 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0)
         rgb /= max(float(np.percentile(rgb[::4, ::4], 99)), 1e-6)
     if bright != 1.0:
         rgb *= bright
-    # BT.709 curve through a 16-bit lookup table (much faster than pow per pixel)
-    idx = (np.clip(rgb, 0, 1) * 65535 + 0.5).astype(np.uint16)
-    out = _bt709_lut()[idx]
+    # BT.709 curve through a 16-bit lookup table (much faster than pow per pixel),
+    # straight to the output bit depth
+    out = _bt709_lut(bps)[cv2.multiply(rgb, (65535.0, 65535.0, 65535.0, 0.0), dtype=cv2.CV_16U)]
 
     flip = int(getattr(raw.sizes, "flip", 0) or 0)  # LibRaw: 3 = 180, 5 = 90 ccw, 6 = 90 cw
     if flip == 3:
@@ -368,10 +392,7 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0)
         out = np.rot90(out, 1)
     elif flip == 6:
         out = np.rot90(out, -1)
-    out = np.ascontiguousarray(out)
-    if bps == 8:
-        return (out * 255 + 0.5).astype(np.uint8)
-    return (out * 65535 + 0.5).astype(np.uint16)
+    return np.ascontiguousarray(out)
 
 
 def detect_raw(frame, sigma=8.0, min_frac=0.01, max_blob=2, iso_ratio=0.25):
@@ -527,38 +548,48 @@ def clamp_impulses(mosaic, protect=3.0, margin=2.5):
     untouched when its immediate neighbours of the *other* colours are also
     raised: that is real light (a star, a lamp, an edge), which always reaches
     several neighbouring photosites through the lens, whereas noise does not."""
+    from concurrent.futures import ThreadPoolExecutor
     h, w = mosaic.shape
     src = mosaic.astype(np.float32)
     score = np.zeros((h, w), np.float32)               # how unusual each photosite is
-    noise_map = np.empty((h, w), np.float32)
-    lim_hi = np.empty((h, w), np.float32)
-    lim_lo = np.empty((h, w), np.float32)
-    for i in (0, 1):
-        for j in (0, 1):
-            p = np.ascontiguousarray(src[i::2, j::2])
-            pad = cv2.copyMakeBorder(p, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
-            ph, pw = p.shape
-            nb = _sort8([pad[1 + dy:1 + dy + ph, 1 + dx:1 + dx + pw]
-                         for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
-            lim_lo[i::2, j::2] = nb[1]
-            lim_hi[i::2, j::2] = nb[6]
-            med = 0.5 * (nb[3] + nb[4])
-            dev = np.abs(p - med)
-            noise = 1.25 * cv2.blur(dev, (15, 15)) + 1.0
-            score[i::2, j::2] = (p - med) / noise
-            noise_map[i::2, j::2] = noise
+    planes = {}
+
+    def plane(ij):                                     # the four colour planes, on separate threads
+        i, j = ij
+        p = np.ascontiguousarray(src[i::2, j::2])
+        pad = cv2.copyMakeBorder(p, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
+        ph, pw = p.shape
+        nb = _sort8([pad[1 + dy:1 + dy + ph, 1 + dx:1 + dx + pw]
+                     for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
+        med = 0.5 * (nb[3] + nb[4])
+        dev = p - med
+        noise = 1.25 * cv2.blur(np.abs(dev), (15, 15)) + 1.0
+        score[i::2, j::2] = dev / noise
+        planes[ij] = (p, nb[1], nb[6], noise)
+    quads = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(plane, quads))
     # strongest positive deviation among the 8 adjacent (other-colour) photosites
     k = np.ones((3, 3), np.uint8)
     k[1, 1] = 0
     nb_up = cv2.dilate(score, k, borderType=cv2.BORDER_REFLECT_101)
-    nb_dn = -cv2.dilate(-score, k, borderType=cv2.BORDER_REFLECT_101)
-    out = src.copy()
-    # only clear outliers: ordinary texture and grain are left alone
-    hi = (src - lim_hi > margin * noise_map) & (nb_up < protect)
-    lo = (lim_lo - src > margin * noise_map) & (nb_dn > -protect)
-    out[hi] = lim_hi[hi]
-    out[lo] = lim_lo[lo]
-    mosaic[...] = np.round(out).astype(mosaic.dtype)
+    nb_dn = cv2.erode(score, k, borderType=cv2.BORDER_REFLECT_101)
+
+    def fix(ij):                                       # only clear outliers: texture and grain stay
+        i, j = ij
+        p, lo_lim, hi_lim, noise = planes[ij]
+        t = margin * noise
+        hi = (p - hi_lim > t) & (nb_up[i::2, j::2] < protect)
+        lo = (lo_lim - p > t) & (nb_dn[i::2, j::2] > -protect)
+        if hi.any() or lo.any():
+            q = p.copy()
+            q[hi] = hi_lim[hi]
+            q[lo] = lo_lim[lo]
+            sub = mosaic[i::2, j::2]
+            ch = hi | lo
+            sub[ch] = np.round(q[ch]).astype(mosaic.dtype)
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(fix, quads))
 
 
 def _mad_sigma(a):
@@ -567,6 +598,25 @@ def _mad_sigma(a):
     if a.size > 400_000:
         a = a[::4, ::4]
     return 1.4826 * float(np.median(np.abs(a))) + 1e-6
+
+
+def _shrink_add(rec, band, t):
+    """rec += band shrunk towards 0 by t (soft threshold), in row bands on a few
+    threads for big images (each piece is plain element-wise work)."""
+    def part(a, b):
+        sh = np.abs(b)
+        sh -= t
+        np.maximum(sh, 0, out=sh)
+        np.copysign(sh, b, out=sh)
+        a += sh
+    h = rec.shape[0]
+    if rec.size < 2_000_000:
+        part(rec, band)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    step = max(64, -(-h // 6))
+    with ThreadPoolExecutor(6) as ex:
+        list(ex.map(lambda y: part(rec[y:y + step], band[y:y + step]), range(0, h, step)))
 
 
 def denoise(rgb, strength=1.0, chroma=1.0, levels=4):
@@ -580,34 +630,40 @@ def denoise(rgb, strength=1.0, chroma=1.0, levels=4):
     maxv = 65535.0 if rgb.dtype == np.uint16 else 255.0
     P = 32                                            # mirrored margin: no edge artefacts
     padded = cv2.copyMakeBorder(rgb, P, P, P, P, cv2.BORDER_REFLECT_101)
-    ycc = cv2.cvtColor(padded.astype(np.float32) / maxv, cv2.COLOR_RGB2YCrCb)
+    ycc = cv2.cvtColor(cv2.multiply(padded, (1 / maxv,) * 3 + (0.0,), dtype=cv2.CV_32F), cv2.COLOR_RGB2YCrCb)
     # isolated luma spikes -> local median
     y = np.ascontiguousarray(ycc[..., 0])
     med = cv2.medianBlur(y, 3)
     dev = y - med
     spikes = np.abs(dev) > 4.0 * _mad_sigma(dev)
     y[spikes] = med[spikes]
-    ycc[..., 0] = y
-    if chroma > 0:
-        for c in (1, 2):
-            ycc[..., c] = cv2.medianBlur(np.ascontiguousarray(ycc[..., c]), 5)
+    chans = [y, None, None]
     weights = [1.0, 0.6, 0.3, 0.15]                  # finest level gets the most
-    for c in range(3):
+
+    def channel(c):                                   # Y, Cr and Cb on separate threads
+        ch = chans[c] if c == 0 else np.ascontiguousarray(ycc[..., c])
+        if c and chroma > 0:
+            ch = cv2.medianBlur(ch, 5)
         k = strength if c == 0 else 2.5 * chroma
-        if k <= 0:
-            continue
-        gp = [np.ascontiguousarray(ycc[..., c])]
-        for _ in range(levels):
-            gp.append(cv2.pyrDown(gp[-1]))
-        rec = gp[-1]
-        for lvl in range(levels - 1, -1, -1):
-            size = (gp[lvl].shape[1], gp[lvl].shape[0])
-            band = gp[lvl] - cv2.pyrUp(gp[lvl + 1], dstsize=size)
-            t = k * _mad_sigma(band) * weights[min(lvl, 3)]
-            rec = cv2.pyrUp(rec, dstsize=size) + np.sign(band) * np.maximum(np.abs(band) - t, 0)
-        ycc[..., c] = rec
-    out = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)[P:-P, P:-P]
-    return (np.clip(out, 0, 1) * maxv + 0.5).astype(rgb.dtype)
+        if k > 0:
+            gp = [ch]
+            for _ in range(levels):
+                gp.append(cv2.pyrDown(gp[-1]))
+            rec = gp[-1]
+            for lvl in range(levels - 1, -1, -1):
+                size = (gp[lvl].shape[1], gp[lvl].shape[0])
+                band = cv2.subtract(gp[lvl], cv2.pyrUp(gp[lvl + 1], dstsize=size))
+                t = k * _mad_sigma(band) * weights[min(lvl, 3)]
+                rec = cv2.pyrUp(rec, dstsize=size)
+                _shrink_add(rec, band, t)
+            ch = rec
+        chans[c] = ch
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(3) as ex:
+        list(ex.map(channel, range(3)))
+    out = cv2.cvtColor(cv2.merge(chans), cv2.COLOR_YCrCb2RGB)[P:-P, P:-P]
+    # back to 8/16 bits: OpenCV rounds and clips to the range itself
+    return cv2.multiply(out, (maxv,) * 3 + (0.0,), dtype=cv2.CV_16U if rgb.dtype == np.uint16 else cv2.CV_8U)
 
 
 

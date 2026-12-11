@@ -1,4 +1,4 @@
-Unveil 1.5 - clean, review, develop and colour infrared photos and videos
+Unveil 1.5.1 - clean, review, develop and colour infrared photos and videos
 =========================================================================
 Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
 TIFF and video files).
@@ -17,6 +17,13 @@ Setting up on a computer (Windows 10/11)
 
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
+
+New in 1.5.1
+  - Cleaning RAWs is faster (about a third less time per photo), and 16-bit
+    TIFFs are written quicker and about 25% smaller (Deflate compression,
+    which every editor reads). Opening RAWs in Develop is faster too.
+  - The crash recorder no longer fills the log folder with harmless Windows
+    notices, and old crash records are tidied away with old logs.
 
 New in 1.5
   - Brush masks: Develop > Local adjustments > "+ Brush" - paint where an

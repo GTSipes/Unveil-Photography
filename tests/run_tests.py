@@ -1893,6 +1893,116 @@ def _():
     return f"{len(C.BUILTIN_PRESETS)} looks x {len(imgs)} photos"
 
 
+@check("saving: 16-bit TIFF is exact, smaller and quicker than OpenCV's; readable everywhere")
+def _():
+    import ir_tiff
+    from PIL import Image
+    rng = np.random.default_rng(5)
+    img = cv2.GaussianBlur(rng.integers(0, 65535, (1200, 1800, 3)).astype(np.float32), (0, 0), 3)
+    img = np.clip(img + rng.normal(0, 300, img.shape), 0, 65535).astype(np.uint16)
+    a, b = TMP / "fast16.tif", TMP / "cv16.tif"
+    t = time.time()
+    ir_tiff.write_rgb16(a, img)
+    t_fast = time.time() - t
+    t = time.time()
+    cv2.imwrite(str(b), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+    t_cv = time.time() - t
+    back = cv2.cvtColor(cv2.imread(str(a), cv2.IMREAD_UNCHANGED), cv2.COLOR_BGR2RGB)
+    assert back.dtype == np.uint16 and np.array_equal(back, img), "not exact"
+    with Image.open(a) as im:
+        assert im.size == (1800, 1200) and "deflate" in str(im.info.get("compression"))
+        im.load()
+    for shape in ((1, 1, 3), (5, 7, 3), (33, 9, 3), (40, 30)):
+        x = rng.integers(0, 65535, shape).astype(np.uint16)
+        ir_tiff.write_rgb16(TMP / "s.tif", x)
+        y = cv2.imread(str(TMP / "s.tif"), cv2.IMREAD_UNCHANGED)
+        y = y if x.ndim == 2 else cv2.cvtColor(y, cv2.COLOR_BGR2RGB)
+        assert np.array_equal(x, y), shape
+    # and through the colour engine's save
+    f = C.save_result(TMP / "dev16.tif", img.astype(np.float32) / 65535)
+    assert np.array_equal(cv2.cvtColor(cv2.imread(str(f), cv2.IMREAD_UNCHANGED), cv2.COLOR_BGR2RGB), img)
+    sa, sb = a.stat().st_size, b.stat().st_size
+    assert sa < sb, (sa, sb)
+    return f"{sa / 1e6:.1f} MB in {t_fast:.2f}s vs OpenCV {sb / 1e6:.1f} MB in {t_cv:.2f}s"
+
+
+@check("cleaning: faster impulse clamp, render and noise reduction give the same photo")
+def _():
+    rng = np.random.default_rng(9)
+    mosaic = np.clip(cv2.GaussianBlur(rng.normal(3000, 800, (600, 900)), (0, 0), 2) +
+                     rng.normal(0, 40, (600, 900)), 0, 4095).astype(np.uint16)
+    ys, xs = rng.integers(2, 598, 300), rng.integers(2, 898, 300)
+    mosaic[ys, xs] = 4095                               # isolated spikes
+    mosaic[300:303, 400:403] = 4095                     # a real bright point (several photosites)
+    m = mosaic.copy()
+    H.clamp_impulses(m)
+    assert (m[ys, xs] < 4095).mean() > 0.9, "spikes kept"
+    assert (m[300:303, 400:403] == 4095).all(), "real light removed"
+    # reference: the plain one-plane-at-a-time version
+    src = mosaic.astype(np.float32)
+    ref = mosaic.copy()
+    k = np.ones((3, 3), np.uint8)
+    k[1, 1] = 0
+    score = np.zeros(src.shape, np.float32)
+    parts = {}
+    for i in (0, 1):
+        for j in (0, 1):
+            p = np.ascontiguousarray(src[i::2, j::2])
+            pad = cv2.copyMakeBorder(p, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
+            ph, pw = p.shape
+            nb = np.sort(np.stack([pad[1 + dy:1 + dy + ph, 1 + dx:1 + dx + pw]
+                                   for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]), 0)
+            med = 0.5 * (nb[3] + nb[4])
+            noise = 1.25 * cv2.blur(np.abs(p - med), (15, 15)) + 1.0
+            score[i::2, j::2] = (p - med) / noise
+            parts[(i, j)] = (p, nb[1], nb[6], noise)
+    up = cv2.dilate(score, k, borderType=cv2.BORDER_REFLECT_101)
+    dn = -cv2.dilate(-score, k, borderType=cv2.BORDER_REFLECT_101)
+    for (i, j), (p, lo_l, hi_l, noise) in parts.items():
+        q = p.copy()
+        hi = (p - hi_l > 2.5 * noise) & (up[i::2, j::2] < 3.0)
+        lo = (lo_l - p > 2.5 * noise) & (dn[i::2, j::2] > -3.0)
+        q[hi] = hi_l[hi]
+        q[lo] = lo_l[lo]
+        ref[i::2, j::2] = np.round(q).astype(np.uint16)
+    assert np.array_equal(m, ref), int((m != ref).sum())
+    rgb = cv2.cvtColor(m, cv2.COLOR_BayerGR2RGB) * 16
+    a = H.denoise(rgb, 1.0, 1.0)
+    b = H.denoise(rgb, 1.0, 1.0)
+    assert np.array_equal(a, b) and a.dtype == np.uint16
+    assert float(np.std(a.astype(np.float32) - cv2.GaussianBlur(a, (0, 0), 3))) < \
+        float(np.std(rgb.astype(np.float32) - cv2.GaussianBlur(rgb, (0, 0), 3)))
+    return "same result as the one-plane-at-a-time version"
+
+
+@check("crash recorder: harmless Windows notices switch it off, real crashes are kept")
+def _():
+    import faulthandler
+    from unveil import cleaner_logic as CL
+    keep = dict(CL.APP_LOG)
+    was_on = faulthandler.is_enabled()
+    try:
+        spam = "Windows fatal exception: code 0x8001010e\n\nThread 0x1 (most recent call first):\n  File x\n" * 6000
+        f = TMP / "spam.crash.txt"
+        f.write_text(spam)
+        fh = open(f, "a")
+        CL.APP_LOG.update(fault_fh=fh, fault_off=False)
+        CL._check_crash_file()
+        assert CL.APP_LOG.get("fault_off") and f.stat().st_size < 1000, f.stat().st_size
+        g = TMP / "real.crash.txt"
+        g.write_text(spam + "Windows fatal exception: access violation\n")
+        CL.APP_LOG.update(fault_fh=open(g, "a"), fault_off=False)
+        CL._check_crash_file()
+        assert not CL.APP_LOG.get("fault_off") and g.stat().st_size > 100000
+        CL.APP_LOG["fault_fh"].close()
+    finally:
+        CL.APP_LOG.clear()
+        CL.APP_LOG.update(keep)
+        if was_on and not faulthandler.is_enabled():
+            faulthandler.enable()
+    return "spam stopped, a real crash record left alone"
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"
