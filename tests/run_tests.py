@@ -1445,6 +1445,53 @@ def _():
     return f"leaves {leaves:+.2f}, stressed {stressed:+.2f}, soil {soil:+.2f}, water {water:+.2f}"
 
 
+@check("film looks: LomoChrome colour shifts, skin and greys kept, grain and halation match in bands")
+def _():
+    import copy as _copy
+
+    def look(name, img, rows=None):
+        pr = next(p for p in C.BUILTIN_PRESETS if p["name"].startswith(name))
+        steps = C.build_steps(C.merge_params(_copy.deepcopy(pr["params"])), _copy.deepcopy(pr["steps"]))
+        w = img.shape[1]
+        ctx = C.measure(steps, img, w)
+        whole = C.run_steps(img, steps, dict(ctx, scale=1.0, full_width=w, origin=(0, 0)))
+        if rows:
+            u = (img * 65535 + 0.5).astype(np.uint16)
+            full = C.render_full(u, steps, ctx, rows=rows, workers=2)
+            ref = C.run_steps(C.to_float(u), steps, dict(ctx, scale=1.0, full_width=w, origin=(0, 0)))
+            assert np.abs(full - ref).max() == 0, name + ": bands differ"
+        return whole
+    cols = {"green": (0.2, 0.6, 0.15), "blue": (0.15, 0.25, 0.8), "yellow": (0.9, 0.85, 0.15),
+            "red": (0.8, 0.1, 0.1), "skin": (0.85, 0.65, 0.52), "grey": (0.5, 0.5, 0.5)}
+    chart = np.zeros((60, 60 * len(cols), 3), np.float32)
+    for i, c in enumerate(cols.values()):
+        chart[:, i * 60:(i + 1) * 60] = c
+    out = look("Film - LomoChrome Purple (ISO 100", chart)
+    got = {k: out[20:40, i * 60 + 20:i * 60 + 40].reshape(-1, 3).mean(0) for i, k in enumerate(cols)}
+    g, b, y, r, sk, gr = (got[k] for k in ("green", "blue", "yellow", "red", "skin", "grey"))
+    assert g[0] > g[1] and g[2] > g[1], f"green should turn purple {g}"
+    assert b[1] > b[0] and b[1] > b[2] * 0.9, f"blue should turn green {b}"
+    assert y[0] > y[1] and y[2] > y[1], f"yellow should turn pink {y}"
+    assert r[0] > 2 * r[1] and r[0] > 2 * r[2], f"red should stay red {r}"
+    hue = lambda c: float(cv2.cvtColor(np.clip(c, 0, 1).reshape(1, 1, 3).astype(np.float32), cv2.COLOR_RGB2HSV)[0, 0, 0])
+    assert abs(((hue(sk) - hue(np.array(cols["skin"])) + 180) % 360) - 180) < 12, "skin should stay natural"
+    assert gr.max() - gr.min() < 0.04, f"grey should stay grey {gr}"
+    tq = look("Film - LomoChrome Turquoise", chart)
+    rt = tq[20:40, 3 * 60 + 20:3 * 60 + 40].reshape(-1, 3).mean(0)
+    bt = tq[20:40, 60 + 20:60 + 40].reshape(-1, 3).mean(0)
+    assert rt[2] > rt[0] and bt[0] > bt[2], f"Turquoise: red to blue {rt}, blue to gold {bt}"
+    # grain and halation: the same in bands as on the whole photo, and fixed to the photo
+    pic = C.to_float(scene(500, 340, 8))
+    pic[100:110, 200:210] = 1.0                       # a bright light for the halation
+    look("Film - CineStill 800T", pic, rows=60)
+    look("Film - Kodak Tri-X", pic, rows=45)
+    import ir_film as FM
+    a = FM.op_grain(pic, {"full_width": 500, "scale": 1.0, "origin": (0, 0)})
+    b2 = FM.op_grain(pic[50:150, 100:300], {"full_width": 500, "scale": 1.0, "origin": (100, 50)})
+    assert np.abs(a[50:150, 100:300] - b2).max() < 1e-5, "grain must stay put in a crop"
+    return f"green {np.round(g, 2)}, blue {np.round(b, 2)}"
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

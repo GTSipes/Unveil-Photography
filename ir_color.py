@@ -963,6 +963,9 @@ def step_margin(steps, full_width, scale):
         elif s.get("op") == "star_reduce":
             import ir_astro as AS
             m += AS.star_margin(full_width, scale)
+        elif s.get("op") == "halation":
+            import ir_film as FM
+            m += FM.halation_margin(full_width, scale, s.get("radius", 1.0))
         elif s.get("op") == "scnr":
             import ir_astro as AS
             m += AS.SCNR_MARGIN
@@ -1038,6 +1041,16 @@ def run_step(img, s, ctx, i):
             out = AS.op_stars(img, stats[i], fw, sc, s.get("amount", 0.6))
         else:
             out = AS.op_nb(img, stats[i], s.get("mode", "hoo"))
+    elif op == "hue_map":
+        import ir_film as FM
+        out = FM.op_hue_map(img, s.get("points", []), s.get("strength", 1.0))
+    elif op == "grain":
+        import ir_film as FM
+        out = FM.op_grain(img, ctx, s.get("amount", 0.25), s.get("size", 1.0), s.get("color", 0.25))
+    elif op == "halation":
+        import ir_film as FM
+        out = FM.op_halation(img, ctx.get("full_width", img.shape[1]), ctx.get("scale", 1.0), s.get("amount", 0.5),
+                             s.get("radius", 1.0), s.get("threshold", 0.75), s.get("tint", (1.0, 0.32, 0.12)))
     elif op == "ndvi":
         import ir_ndvi as NV
         a = {k: s.get(k, v) for k, v in (("mode", "blue"), ("ir_in_blue", 0.0))}
@@ -1349,6 +1362,110 @@ BUILTIN_PRESETS = [
               "more orange before the swap).",
      "params": {}, "steps": _steps({"op": "aero", "label": "Aerochrome white balance (blue sky)",
                                     "sky": [0.80, 0.52, 0.28]}, SWAP_STEP)},
+    {"name": "Film - LomoChrome Purple (ISO 100, shiny purple)", "filters": ["any"],
+     "about": "Lomography's colour-shifting negative film, for normal (visible light) photos: blue becomes "
+              "green, green becomes purple, yellow becomes pink, pink turns yellow-orange, while reds and skin "
+              "stay natural. Rated at ISO 100 the greens come out a shiny, lighter purple.",
+     "params": {}, "steps": _steps(
+        {"op": "hue_map", "label": "LomoChrome Purple colours",
+         "points": [[0, 0, 1.0, 1.0], [22, 20, 1.0, 1.0], [40, 8, 1.1, 1.0], [60, 330, 1.2, 1.05], [90, 305, 1.1, 1.0],
+                    [120, 285, 1.15, 1.08], [180, 160, 1.1, 1.0], [220, 135, 0.9, 1.05], [270, 95, 0.8, 1.0],
+                    [330, 45, 1.1, 1.0]]},
+        {"op": "curves", "label": "Film curve", "chans": {"rgb": [(0, 14), (64, 66), (128, 132), (192, 198), (255, 250)]}},
+        {"op": "color_balance", "label": "Purple shadows", "shadows": [4, -10, 8]},
+        {"op": "grain", "label": "Grain", "amount": 0.3})},
+    {"name": "Film - LomoChrome Purple (ISO 400, indigo greens)", "filters": ["any"],
+     "about": "LomoChrome Purple rated at ISO 400: greens shift into a darker indigo, more contrast and grain.",
+     "params": {}, "steps": _steps(
+        {"op": "hue_map", "label": "LomoChrome Purple colours (ISO 400)",
+         "points": [[0, 0, 1.05, 1.0], [22, 20, 1.0, 1.0], [40, 6, 1.1, 0.95], [60, 325, 1.15, 1.0], [90, 290, 1.1, 0.9],
+                    [120, 262, 1.2, 0.78], [180, 165, 1.1, 0.95], [220, 140, 0.95, 1.0], [270, 100, 0.8, 0.95],
+                    [330, 45, 1.1, 1.0]]},
+        {"op": "curves", "label": "Film curve", "chans": {"rgb": [(0, 6), (64, 56), (128, 128), (192, 202), (255, 252)]}},
+        {"op": "color_balance", "label": "Purple shadows", "shadows": [6, -12, 12]},
+        {"op": "grain", "label": "Grain", "amount": 0.4})},
+    {"name": "Film - LomoChrome Turquoise", "filters": ["any"],
+     "about": "Lomography's turquoise colour-shifting film: red and orange become blue, pink becomes purple, "
+              "yellow becomes turquoise, green deep emerald, blue sky golden, purple brown.",
+     "params": {}, "steps": _steps(
+        {"op": "hue_map", "label": "LomoChrome Turquoise colours",
+         "points": [[0, 220, 1.1, 1.0], [30, 210, 1.05, 1.0], [60, 175, 1.1, 1.05], [120, 140, 1.05, 0.75],
+                    [180, 95, 0.8, 1.0], [220, 40, 1.1, 1.05], [280, 30, 0.6, 0.85], [330, 275, 1.0, 1.0]]},
+        {"op": "curves", "label": "Film curve", "chans": {"rgb": [(0, 10), (64, 60), (128, 130), (192, 200), (255, 250)]}},
+        {"op": "color_balance", "label": "Teal shadows", "shadows": [-10, 0, 12]},
+        {"op": "grain", "label": "Grain", "amount": 0.35})},
+    {"name": "Film - LomoChrome Metropolis", "filters": ["any"],
+     "about": "Lomography Metropolis: high contrast with a muted palette ('colour film noir'), reds keep some "
+              "punch, cool shadows, gritty grain.",
+     "params": {}, "steps": _steps(
+        {"op": "vibrance", "label": "Muted colours", "vibrance": 0, "saturation": -50},
+        {"op": "hsl", "label": "Reds keep their punch", "master": [0, 0, 0],
+         "ranges": [[list(RANGE_DEFAULT["Reds"]), 0, 35, 0]]},
+        {"op": "curves", "label": "High-contrast curve", "chans": {"rgb": [(0, 4), (64, 46), (128, 128), (192, 212), (255, 252)]}},
+        {"op": "color_balance", "label": "Cool shadows", "shadows": [-8, 0, 8], "highlights": [3, 0, -3]},
+        {"op": "grain", "label": "Grain", "amount": 0.45})},
+    {"name": "Film - Kodak Portra 400", "filters": ["any"],
+     "about": "Portra's soft, warm, pastel colour negative look: gentle contrast with lifted blacks and "
+              "rolled-off highlights, flattering skin, muted yellow-leaning greens, fine grain.",
+     "params": {}, "steps": _steps(
+        {"op": "curves", "label": "Soft film curve", "chans": {"rgb": [(0, 16), (64, 72), (128, 134), (192, 194), (255, 246)]}},
+        {"op": "color_balance", "label": "Warm midtones", "midtones": [5, 0, -7], "shadows": [0, 0, 3]},
+        {"op": "hsl", "label": "Muted greens and blues", "master": [0, 0, 0],
+         "ranges": [[list(RANGE_DEFAULT["Greens"]), -8, -18, 0], [list(RANGE_DEFAULT["Blues"]), 0, -12, 0],
+                    [list(RANGE_DEFAULT["Reds"]), 3, -6, 0]]},
+        {"op": "grain", "label": "Grain", "amount": 0.2})},
+    {"name": "Film - Kodak Ektar 100", "filters": ["any"],
+     "about": "Ektar: the most vivid Kodak colour negative - punchy reds, deep blue skies, crisp contrast, "
+              "almost no grain.",
+     "params": {}, "steps": _steps(
+        {"op": "curves", "label": "Contrast", "chans": {"rgb": [(0, 4), (64, 56), (128, 130), (192, 204), (255, 254)]}},
+        {"op": "vibrance", "label": "Vivid", "vibrance": 15, "saturation": 10},
+        {"op": "hsl", "label": "Reds and blues", "master": [0, 0, 0],
+         "ranges": [[list(RANGE_DEFAULT["Reds"]), 0, 15, 0], [list(RANGE_DEFAULT["Blues"]), 5, 15, -5]]},
+        {"op": "grain", "label": "Grain", "amount": 0.1})},
+    {"name": "Film - Kodak Gold 200", "filters": ["any"],
+     "about": "Kodak Gold's warm, golden consumer-film colours: yellow-warm midtones and highlights, "
+              "saturated warm tones, slightly lifted blacks, visible grain.",
+     "params": {}, "steps": _steps(
+        {"op": "curves", "label": "Film curve", "chans": {"rgb": [(0, 12), (64, 68), (128, 134), (192, 198), (255, 250)]}},
+        {"op": "color_balance", "label": "Golden warmth", "midtones": [8, 0, -12], "highlights": [4, 0, -10]},
+        {"op": "vibrance", "label": "Saturation", "vibrance": 5, "saturation": 8},
+        {"op": "hsl", "label": "Yellow-green foliage", "master": [0, 0, 0],
+         "ranges": [[list(RANGE_DEFAULT["Greens"]), -10, -5, 0]]},
+        {"op": "grain", "label": "Grain", "amount": 0.3})},
+    {"name": "Film - Fuji Velvia 50", "filters": ["any"],
+     "about": "Velvia slide film: very saturated, deep greens and blues, strong contrast and dense shadows - "
+              "the classic landscape film.",
+     "params": {}, "steps": _steps(
+        {"op": "curves", "label": "Slide-film contrast", "chans": {"rgb": [(0, 0), (64, 50), (128, 128), (192, 208), (255, 255)]}},
+        {"op": "vibrance", "label": "Saturation", "vibrance": 10, "saturation": 25},
+        {"op": "hsl", "label": "Greens and blues", "master": [0, 0, 0],
+         "ranges": [[list(RANGE_DEFAULT["Greens"]), 5, 20, 0], [list(RANGE_DEFAULT["Blues"]), 0, 20, -5],
+                    [list(RANGE_DEFAULT["Reds"]), 0, 10, 0]]},
+        {"op": "color_balance", "label": "Magenta shadows", "shadows": [0, -5, 3]},
+        {"op": "grain", "label": "Grain", "amount": 0.08})},
+    {"name": "Film - CineStill 800T", "filters": ["any"],
+     "about": "CineStill 800T, tungsten-balanced cinema film: cool blue-teal colours (warm only under "
+              "tungsten light), lifted blacks, and its trademark red-orange halation glow around bright "
+              "lights. Best on night and city-light photos.",
+     "params": {}, "steps": _steps(
+        {"op": "color_balance", "label": "Tungsten balance", "midtones": [-6, 0, 14], "shadows": [-10, 0, 8]},
+        {"op": "curves", "label": "Film curve", "chans": {"rgb": [(0, 14), (64, 66), (128, 130), (192, 196), (255, 250)]}},
+        {"op": "halation", "label": "Halation", "amount": 0.6},
+        {"op": "grain", "label": "Grain", "amount": 0.45})},
+    {"name": "Film - Ilford HP5 Plus 400 (black and white)", "filters": ["any"],
+     "about": "Ilford HP5 Plus: classic panchromatic black and white with medium contrast and visible grain.",
+     "params": {}, "steps": _steps(
+        {"op": "black_white", "label": "Black and white (panchromatic)"},
+        {"op": "curves", "label": "Film curve", "chans": {"rgb": [(0, 8), (64, 60), (128, 130), (192, 200), (255, 250)]}},
+        {"op": "grain", "label": "Grain", "amount": 0.5, "color": 0})},
+    {"name": "Film - Kodak Tri-X 400 (black and white)", "filters": ["any"],
+     "about": "Kodak Tri-X: punchy, gritty black and white - deeper blacks, bright highlights, strong grain.",
+     "params": {}, "steps": _steps(
+        {"op": "black_white", "label": "Black and white", "weights": {"Reds": 50, "Yellows": 70, "Greens": 50,
+                                                                      "Cyans": 50, "Blues": 25, "Magentas": 60}},
+        {"op": "curves", "label": "Contrasty curve", "chans": {"rgb": [(0, 0), (64, 44), (128, 128), (192, 214), (255, 255)]}},
+        {"op": "grain", "label": "Grain", "amount": 0.65, "size": 1.3, "color": 0})},
     {"name": "Soft pink foliage - 550nm to 665nm (like Kolari's Soft Pink LUT)", "filters": ["550", "590", "665"],
      "about": "Red/blue swap and auto levels, then the yellow-orange foliage turned candy pink; the sky stays "
               "pale blue-turquoise. Tuned on Super Color 590nm photos.",
@@ -2022,6 +2139,18 @@ def describe_step(s):
                (f", {len(s.get('ranges', []))} colour range(s)" if s.get("ranges") else "")
     if op == "auto_levels":
         return f"{lab}: automatic (" + ("each channel" if s.get("per_channel", True) else "contrast only") + ")"
+    if op == "hue_map":
+        names = {0: "red", 30: "orange", 60: "yellow", 90: "yellow-green", 120: "green", 150: "green-cyan",
+                 180: "cyan", 210: "sky blue", 220: "blue", 240: "blue", 270: "violet", 280: "purple",
+                 300: "magenta", 330: "pink"}
+        moves = [f"{names.get(int(p[0]), str(int(p[0])) + '\u00b0')} \u2192 "
+                 f"{names.get(int(round(p[1] / 30.0) * 30) % 360, str(int(p[1])) + '\u00b0')}"
+                 for p in s.get("points", []) if abs(((p[1] - p[0] + 180) % 360) - 180) > 12]
+        return f"{lab}: " + (", ".join(moves) if moves else "colours adjusted")
+    if op == "grain":
+        return f"{lab}: film grain {float(s.get('amount', 0.25)) * 100:.0f}%, size {float(s.get('size', 1.0)):.1f}"
+    if op == "halation":
+        return f"{lab}: red glow around bright lights {float(s.get('amount', 0.5)) * 100:.0f}%"
     if op == "ndvi":
         import ir_ndvi as NV
         src = "blue pixels = NIR, red - blue = red (red + IR filter)" if s.get("mode") == "red" else \

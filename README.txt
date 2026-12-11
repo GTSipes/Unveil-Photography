@@ -1,4 +1,4 @@
-Unveil 1.4 - clean, review, develop and colour infrared photos and videos
+Unveil 1.4.1 - clean, review, develop and colour infrared photos and videos
 =========================================================================
 Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
 TIFF and video files).
@@ -26,6 +26,9 @@ New in 1.4
   - NDVI plant-health maps for blue + IR and red + IR filters.
   - Looks for Kolari IR Chrome and Candy Chrome, and Soft/Deep Pink and Deep Gold
     foliage for 550-665nm filters; "Aerochrome by white balance" (1.3.1).
+  - Film looks (1.4.1): LomoChrome Purple (ISO 100 / 400), Turquoise, Metropolis,
+    Kodak Portra 400, Ektar 100, Gold 200, Fuji Velvia 50, CineStill 800T
+    (with halation), Ilford HP5 and Kodak Tri-X black and white, with film grain.
   - New filter tags: 550nm, IR Chrome, Candy Chrome, Blue + IR, Red + IR,
     H-alpha, dual-band.
 
@@ -39,6 +42,7 @@ What's in this folder
   ir_color.py           colour engine: looks, Aerochrome film map, Photoshop actions
   ir_astro.py           night sky: star alignment, stacking, astro Develop steps
   ir_ndvi.py            NDVI plant-health maps
+  ir_film.py            film looks: colour shifts, grain, halation
   ir_focus.py           blur check and per-camera blur models
   hotpixels_D90.npz     the D90's hot-pixel map
   Models\               face model (blur check) and starting blur models (Models\blur)
