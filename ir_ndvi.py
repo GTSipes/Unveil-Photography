@@ -105,3 +105,13 @@ def legend(scale, lo, hi, width=600, height=60):
         cv2.putText(img, txt, (min(max(0, x - tw // 2), width - tw), height - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     (25, 25, 25), 1, cv2.LINE_AA)
     return img.astype(np.float32) / 255
+
+
+def legends_for(steps, ctx):
+    """[(scale, lo, hi)] of the NDVI steps in a recipe, with the range they used."""
+    out = []
+    stats = (ctx or {}).get("stats") or {}
+    for i, st in enumerate(steps or []):
+        if st.get("op") == "ndvi" and i in stats:
+            out.append((st.get("scale", "classic"), stats[i]["lo"], stats[i]["hi"]))
+    return out

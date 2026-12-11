@@ -17,6 +17,9 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 from . import core
 from .core import F, H
 
@@ -366,3 +369,118 @@ def folder_hash(folder):
 
 def now():
     return time.strftime("%Y-%m-%d %H:%M")
+
+
+# ------------------------------------------------------------------ similar photos
+SIM_SIDE = 512          # analysis size (embedded raw previews decode fast at this size)
+
+
+def photo_signature(rgb):
+    """Cheap description of a photo for finding near-duplicates:
+    (64-bit gradient hash, 16x16 normalised grey thumbnail, sharpness).
+    Sharpness: see sharpness()."""
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb
+    h, w = g.shape
+    s = SIM_SIDE / max(h, w)
+    if s < 1:
+        g = cv2.resize(g, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(g, (9, 8), interpolation=cv2.INTER_AREA).astype(np.int16)
+    bits = (small[:, 1:] > small[:, :-1]).ravel()
+    dh = int(np.packbits(bits).view(">u8")[0])
+    t = cv2.resize(g, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
+    t -= t.mean()
+    t /= max(float(np.linalg.norm(t)), 1e-6)
+    sharp = sharpness(g)
+    return dh, t, sharp
+
+
+def sharpness(g):
+    """How crisp the sharpest edges are, on a ~512 px grey copy: the 99.5th percentile of the
+    Laplacian over the 99.5th percentile of the gradient (a blurred edge keeps its height
+    but loses its curvature), so brightness, contrast and how much of the frame is soft
+    sky don't matter. A light blur first keeps sensor noise from counting as detail."""
+    f = cv2.GaussianBlur(g.astype(np.float32), (0, 0), 0.7)
+    lap = np.abs(cv2.Laplacian(f, cv2.CV_32F, ksize=1))
+    gx = cv2.Sobel(f, cv2.CV_32F, 1, 0, ksize=1)
+    gy = cv2.Sobel(f, cv2.CV_32F, 0, 1, ksize=1)
+    grad = cv2.magnitude(gx, gy)
+    return float(np.percentile(lap, 99.5) / max(float(np.percentile(grad, 99.5)), 1.0) * 100)
+
+
+def _popcount64(x):
+    x = x - ((x >> np.uint64(1)) & np.uint64(0x5555555555555555))
+    x = (x & np.uint64(0x3333333333333333)) + ((x >> np.uint64(2)) & np.uint64(0x3333333333333333))
+    x = (x + (x >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
+    return ((x * np.uint64(0x0101010101010101)) >> np.uint64(56)).astype(np.int32)
+
+
+SIMILARITY = {"Identical or near-identical": (6, 0.97), "Similar (bursts, retakes)": (12, 0.90),
+              "Loosely similar (same scene)": (18, 0.80)}
+
+
+def similar_groups(paths, load, strictness="Similar (bursts, retakes)", progress=None, stop=None, sigs=None):
+    """Group photos that look alike. load(path) -> RGB (small is fine).
+    Two photos match when their gradient hashes are close AND their grey thumbnails
+    correlate; groups join matches together. Returns a list of groups (2+ photos),
+    each a list of dicts {path, sharp, best} sharpest first, largest groups first.
+    sigs: optional dict cache path -> signature, filled in as photos are read."""
+    max_bits, min_corr = SIMILARITY.get(strictness, SIMILARITY["Similar (bursts, retakes)"])
+    from concurrent.futures import ThreadPoolExecutor
+    paths = list(paths)
+    sigs = {} if sigs is None else sigs
+
+    def sig(p):
+        if stop is not None and stop():
+            return p, None
+        try:
+            return p, photo_signature(load(p))
+        except Exception:
+            return p, None
+    todo = [p for p in paths if str(p) not in sigs]
+    done = len(paths) - len(todo)
+    workers = max(1, min(4, (os.cpu_count() or 2)))     # decoding previews releases the GIL
+    with ThreadPoolExecutor(workers, thread_name_prefix="similar") as ex:
+        for p, sg in ex.map(sig, todo):
+            if stop is not None and stop():
+                raise RuntimeError("stopped")
+            sigs[str(p)] = sg
+            done += 1
+            if progress:
+                progress(done, len(paths))
+    ok = [p for p in paths if sigs.get(str(p)) is not None]
+    n = len(ok)
+    if n < 2:
+        return []
+    hashes = np.array([sigs[str(p)][0] for p in ok], np.uint64)
+    thumbs = np.stack([sigs[str(p)][1] for p in ok])
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i in range(n - 1):                      # row by row: memory stays O(n)
+        d = _popcount64(hashes[i] ^ hashes[i + 1:])
+        cand = np.nonzero(d <= max_bits)[0]
+        if not len(cand):
+            continue
+        corr = thumbs[i + 1 + cand] @ thumbs[i]
+        for j in cand[corr >= min_corr]:
+            a, b = find(i), find(i + 1 + int(j))
+            if a != b:
+                parent[b] = a
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    out = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        g = sorted(({"path": ok[i], "sharp": sigs[str(ok[i])][2]} for i in members), key=lambda d: -d["sharp"])
+        for k, d in enumerate(g):
+            d["best"] = k == 0
+        out.append(g)
+    out.sort(key=lambda g: (-len(g), str(g[0]["path"])))
+    return out

@@ -14,6 +14,8 @@ from .core import C, H
 
 SAVE_FORMATS = {"TIFF (16-bit)": ".tif", "JPEG": ".jpg", "PNG (16-bit)": ".png"}
 RAW_ENGINES = {"Unveil (fast)": "unveil", "Darktable": "darktable"}
+SIZES = {"Full size": 0, "Long edge 6000 px": 6000, "Long edge 4000 px": 4000, "Long edge 3000 px": 3000,
+         "Long edge 2048 px (web)": 2048, "Long edge 1600 px": 1600, "Long edge 1080 px (social)": 1080}
 DT_BASE_EV = 1.0                  # same as Develop: Darktable's plain render is ~1 stop darker
 PER_PHOTO = ("wb", "temp", "tint", "exposure",      # belong to one photo, not to a look
              "spots", "spots_ref", "angle", "crop", "aspect", "persp_v", "persp_h", "local")
@@ -30,10 +32,11 @@ def look_slug(settings):
     return look or "color"
 
 
-def out_path(src, settings, out_dir, ext):
+def out_path(src, settings, out_dir, ext, long_edge=0):
     src = Path(src)
     stem = src.stem[:-6] if src.stem.endswith("_clean") else src.stem
-    return Path(out_dir) / f"{stem}_{look_slug(settings)}{ext}"
+    size = f"_{int(long_edge)}px" if long_edge else ""
+    return Path(out_dir) / f"{stem}_{look_slug(settings)}{size}{ext}"
 
 
 def source_for(entry):
@@ -65,6 +68,7 @@ def settings_for(src, own, current, mode, tag=None, copy_wb=False, tag_wb=True):
     if mode == OWN_ONLY:
         return None
     s = copy.deepcopy(current)
+    s.pop("trim", None)                   # a video's cut belongs to that video
     if not copy_wb:                       # the current photo's picked neutral / exposure aren't this photo's
         d = C.default_params()
         params = C.merge_params(s.get("params"))
@@ -78,7 +82,8 @@ def settings_for(src, own, current, mode, tag=None, copy_wb=False, tag_wb=True):
     return s
 
 
-def plan(entries, current, mode, copy_wb=False, tag_wb=True, out_dir=None, ext=".tif", skip_existing=True):
+def plan(entries, current, mode, copy_wb=False, tag_wb=True, out_dir=None, ext=".tif", skip_existing=True,
+         long_edge=0):
     """[(src, settings, out)] for the photos that will be developed, and the
     counts of photos left out: {"no_settings": n, "exists": n}."""
     todo, left = [], {"no_settings": 0, "exists": 0}
@@ -89,7 +94,8 @@ def plan(entries, current, mode, copy_wb=False, tag_wb=True, out_dir=None, ext="
         if s is None:
             left["no_settings"] += 1
             continue
-        out = out_path(src, s, out_dir, V.out_suffix(src, V.ffmpeg()) if V.is_video(src) else ext)
+        vid = V.is_video(src)
+        out = out_path(src, s, out_dir, V.out_suffix(src, V.ffmpeg()) if vid else ext, 0 if vid else long_edge)
         if str(out).lower() in seen:
             continue
         seen.add(str(out).lower())
@@ -100,8 +106,18 @@ def plan(entries, current, mode, copy_wb=False, tag_wb=True, out_dir=None, ext="
     return todo, left
 
 
-def develop_one(src, settings, out, hotpixel_map=None, dt=None, stop=None):
-    """Load, colour and save one photo at full size. Returns the saved path."""
+def resize_long(img, long_edge):
+    """Shrink so the long edge is at most long_edge px (never enlarges)."""
+    h, w = img.shape[:2]
+    if not long_edge or max(h, w) <= long_edge:
+        return img
+    s = long_edge / max(h, w)
+    return cv2.resize(img, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+
+
+def develop_one(src, settings, out, hotpixel_map=None, dt=None, stop=None, quality=95, long_edge=0):
+    """Load, colour and save one photo (full size unless long_edge is set; JPEG at
+    `quality`). Returns the saved path."""
     src, out = Path(src), Path(out)
     if out.resolve() == src.resolve():
         raise ValueError("would overwrite the photo itself")
@@ -121,13 +137,31 @@ def develop_one(src, settings, out, hotpixel_map=None, dt=None, stop=None):
         params["exposure"] = 0.0                       # Darktable applied it already
     else:
         img, _ = C.load_photo(src, hotpixel_map, raw_wb=raw_wb, headroom=headroom)
-    result = render(img, params, settings.get("steps") or [], src, headroom)
+    info = {}
+    result = render(img, params, settings.get("steps") or [], src, headroom, info=info)
+    result = resize_long(result, long_edge)
     out.parent.mkdir(parents=True, exist_ok=True)
-    C.save_result(out, result, src)
+    C.save_result(out, result, src, quality=quality)
+    save_legends(out, info)
     return out
 
 
-def render(base, params, action_steps, src, headroom=1.0, meta=None, dust=None, progress=None, extras=None):
+def save_legends(out, info):
+    """A photo saved with an NDVI look gets its colour scale next to it as
+    <name>_legend.png (values at the ends and middle). Returns the files written."""
+    import ir_ndvi as NV
+    out = Path(out)
+    files = []
+    for k, (scale, lo, hi) in enumerate(NV.legends_for(info.get("steps"), info.get("ctx"))):
+        f = out.with_name(f"{out.stem}_legend{'' if k == 0 else k + 1}.png")
+        img = NV.legend(scale, lo, hi, width=800, height=70)
+        if cv2.imwrite(str(f), cv2.cvtColor((img * 255 + 0.5).astype("uint8"), cv2.COLOR_RGB2BGR)):
+            files.append(f)
+    return files
+
+
+def render(base, params, action_steps, src, headroom=1.0, meta=None, dust=None, progress=None, extras=None,
+           info=None):
     """A developed photo -> the finished full-size photo (float RGB), exactly as Develop:
     dust, flat field, lens, spots, straighten / tilt / crop, then the recipe with this
     photo's noise model and the masks placed on it."""
@@ -146,24 +180,48 @@ def render(base, params, action_steps, src, headroom=1.0, meta=None, dust=None, 
     ctx = C.measure(steps, analysis, w, C.mask_context(params, base.shape[1], base.shape[0], ex.get("focal35")))
     if params.get("nr_lum") or params.get("nr_color"):
         ctx["nlf"] = LN.noise_model(stages.get("lens", work), meta)   # measured before spots and crop, as Develop
+    if info is not None:
+        info.update(steps=steps, ctx=ctx)
     return C.render_full(work, steps, ctx, progress=progress)
 
 
-def develop_many(todo, hotpixel_map=None, dt=None, stop=None, progress=None):
-    """Develop every (src, settings, out). progress(i, n, src, error_or_None).
-    Returns (done, failed) where failed is [(src, error text)]."""
-    done, failed = [], []
+def develop_many(todo, hotpixel_map=None, dt=None, stop=None, progress=None, workers=1, quality=95, long_edge=0):
+    """Develop every (src, settings, out), `workers` at a time. progress(i, n, src,
+    error_or_None) as each finishes. Returns (done, failed) where failed is
+    [(src, error text)], both in the order given."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
     n = len(todo)
-    for i, (src, settings, out) in enumerate(todo):
+    results = [None] * n
+    count = [0]
+    lock = threading.Lock()
+    if dt is not None and workers > 1:
+        dt.set_parallel(workers)
+
+    def one(i):
+        src, settings, out = todo[i]
         if stop is not None and stop.is_set():
-            break
+            return
         err = None
         try:
-            done.append(develop_one(src, settings, out, hotpixel_map, dt, stop))
+            results[i] = (True, develop_one(src, settings, out, hotpixel_map, dt, stop, quality, long_edge))
         except Exception as e:                     # one bad photo doesn't stop the rest
             err = str(e) or type(e).__name__
-            failed.append((src, err))
+            results[i] = (False, (src, err))
             core.alog(f"Batch develop: {src} failed: {err}", "warning", exc=True)
+        with lock:
+            count[0] += 1
+            k = count[0]
         if progress:
-            progress(i + 1, n, src, err)
+            progress(k, n, src, err)
+
+    workers = max(1, min(int(workers), n or 1))
+    if workers == 1:
+        for i in range(n):
+            one(i)
+    else:
+        with ThreadPoolExecutor(workers, thread_name_prefix="batch-develop") as ex:
+            list(ex.map(one, range(n)))
+    done = [r[1] for r in results if r and r[0]]
+    failed = [r[1] for r in results if r and not r[0]]
     return done, failed

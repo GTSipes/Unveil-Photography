@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from . import core
-from .core import C, H
+from .core import C
 
 _DB = None
 _DB_KEY = None

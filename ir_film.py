@@ -58,14 +58,23 @@ def op_hue_map(img, points, strength=1.0):
     hue_t = _wheel(points, 1, 0.0)
     sat_t = _wheel(points, 2, 1.0)
     val_t = _wheel(points, 3, 1.0)
-    hi = np.clip(hsv[..., 0], 0, 359.999).astype(np.int32)
+    # tables on a 0.25 degree grid: one lookup each instead of per-pixel hue arithmetic
+    grid = np.arange(1440, dtype=np.float32) / 4
+    gi = (grid.astype(np.int32)) % 360
+    shift_t = ((hue_t[gi] - grid + 180) % 360 - 180).astype(np.float32)
+    h = hsv[..., 0]
+    hi = np.minimum((h * 4).astype(np.int32), 1439)
     s = hsv[..., 1]
-    w = np.clip((s - 0.02) / 0.13, 0, 1) * float(strength)      # greys don't change
-    dh = (hue_t[hi] - hsv[..., 0] + 180) % 360 - 180
-    out = hsv.copy()
-    out[..., 0] = (hsv[..., 0] + w * dh) % 360
-    out[..., 1] = np.clip(s * (1 + w * (sat_t[hi] - 1)), 0, 1)
-    out[..., 2] = np.clip(hsv[..., 2] * (1 + w * (val_t[hi] - 1)), 0, 1)
+    w = np.clip((s - 0.02) * (1 / 0.13), 0, 1)
+    if strength != 1.0:
+        w *= float(strength)
+    out = np.empty_like(hsv)
+    hue = h + w * shift_t[hi]
+    hue[hue >= 360] -= 360
+    hue[hue < 0] += 360
+    out[..., 0] = hue
+    out[..., 1] = np.minimum(s * (1 + w * (sat_t[gi][hi] - 1)), 1)
+    out[..., 2] = np.minimum(hsv[..., 2] * (1 + w * (val_t[gi][hi] - 1)), 1)
     return np.clip(cv2.cvtColor(out, cv2.COLOR_HSV2RGB), 0, 1).astype(np.float32)
 
 
@@ -81,9 +90,16 @@ def _hash(ix, iy, seed):
 
 
 def _noise(shape, ctx, cell, seed):
+    """Smooth value noise fixed to full-size photo coordinates (so it doesn't move with
+    the preview, a crop or the bands a photo is saved in)."""
     h, w = shape
     sc = float(ctx.get("scale", 1.0))
     ox, oy = ctx.get("origin", (0, 0))
+    if cell * sc < 1.0 and sc < 1.0:
+        # a zoomed-out preview: several grain cells per pixel, so their smooth shape can't
+        # show - one random value per pixel (with the same spread) is 4x quicker
+        X, Y = np.meshgrid(np.arange(w, dtype=np.int64) + int(ox), np.arange(h, dtype=np.int64) + int(oy))
+        return _hash(X, Y, seed + 101) * np.float32(0.742)
     # full-size photo coordinates of each pixel centre, in grain cells
     xs = ((np.arange(w, dtype=np.float64) + ox + 0.5) / sc) / cell
     ys = ((np.arange(h, dtype=np.float64) + oy + 0.5) / sc) / cell
@@ -91,7 +107,17 @@ def _noise(shape, ctx, cell, seed):
     fx, fy = (xs - x0).astype(np.float32), (ys - y0).astype(np.float32)
     fx = fx * fx * (3 - 2 * fx)
     fy = fy * fy * (3 - 2 * fy)
-    X0, Y0 = np.meshgrid(x0.astype(np.int64), y0.astype(np.int64))
+    x0, y0 = x0.astype(np.int64), y0.astype(np.int64)
+    gx0, gy0 = int(x0[0]), int(y0[0])
+    nx, ny = int(x0[-1]) - gx0 + 2, int(y0[-1]) - gy0 + 2
+    if nx * ny < 0.6 * w * h:
+        # fewer grain cells than pixels: hash each cell corner once, then blend rows and columns
+        GX, GY = np.meshgrid(np.arange(gx0, gx0 + nx, dtype=np.int64), np.arange(gy0, gy0 + ny, dtype=np.int64))
+        lat = _hash(GX, GY, seed)
+        iy, ix = y0 - gy0, x0 - gx0
+        rows = lat[iy] * (1 - fy)[:, None] + lat[iy + 1] * fy[:, None]          # (h, nx)
+        return rows[:, ix] * (1 - fx) + rows[:, ix + 1] * fx
+    X0, Y0 = np.meshgrid(x0, y0)
     FX, FY = np.meshgrid(fx, fy)
     a = _hash(X0, Y0, seed)
     b = _hash(X0 + 1, Y0, seed)

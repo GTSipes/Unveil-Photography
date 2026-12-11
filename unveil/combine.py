@@ -186,8 +186,120 @@ def run(mode, paths, hotpixel_map=None, do_align=True, balance=True, preview=0, 
     return combine(mode, imgs, balance), notes
 
 
-def stack_run(paths, hotpixel_map=None, method="sigma", do_align=True, raw_wb="as-shot", progress=None, stop=None):
+def stack_run(paths, hotpixel_map=None, method="sigma", do_align=True, raw_wb="as-shot", progress=None, stop=None,
+              darks=(), flats=()):
     """Stack night-sky frames (see ir_astro.stack). Returns (float RGB, notes)."""
     import ir_astro as AS
     return AS.stack(paths, lambda p: load(p, hotpixel_map, raw_wb)[0], method=method, align=do_align,
-                    progress=progress, stop=stop)
+                    progress=progress, stop=stop, darks=darks, flats=flats)
+
+
+# ================================================================== HDR merge
+def _brightness(img):
+    return float(np.median(mono(img)[::4, ::4]))
+
+
+def hdr_merge(imgs, do_align=True, progress=None):
+    """Bracketed exposures (float RGB, display gamma) -> one photo with detail in both
+    the shadows and the highlights (Mertens exposure fusion: each pixel taken mostly
+    from the frames where it is well exposed, sharp and colourful; no tone mapping
+    needed). Frames are lined up on the middle exposure first."""
+    if len(imgs) < 2:
+        raise ValueError("choose at least two exposures of the same scene")
+    order = sorted(range(len(imgs)), key=lambda i: _brightness(imgs[i]))
+    imgs = [imgs[i] for i in order]
+    ref_i = len(imgs) // 2
+    ref = imgs[ref_i]
+    h, w = ref.shape[:2]
+    notes = [f"{len(imgs)} exposures, from darkest to brightest; lined up on the middle one"]
+    frames = []
+    for k, im in enumerate(imgs):
+        if im.shape[:2] != (h, w):
+            im = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
+        if do_align and k != ref_i:
+            # compare with the same brightness: exposure differences would upset the fit
+            gain = (_brightness(ref) + 1e-4) / (_brightness(im) + 1e-4)
+            warp, q = align(ref, np.clip(im * gain, 0, 1))
+            if warp is None:
+                notes.append(f"exposure {k + 1}: couldn't be lined up (match {q:.2f}) - used as shot")
+            else:
+                im = warp_to(ref.shape, im, warp)
+                notes.append(f"exposure {k + 1}: lined up (match {q:.2f})")
+        frames.append(np.clip(im, 0, 1).astype(np.float32))
+        if progress:
+            progress(0.6 * (k + 1) / len(imgs))
+    fused = cv2.createMergeMertens().process(frames)
+    lo, hi = np.percentile(fused[::4, ::4], (0.05, 99.95))
+    out = np.clip((fused - min(lo, 0.0)) / max(hi - min(lo, 0.0), 1e-6), 0, 1)
+    if progress:
+        progress(1.0)
+    return out.astype(np.float32), notes
+
+
+def hdr_run(paths, hotpixel_map=None, do_align=True, raw_wb="as-shot", progress=None):
+    imgs = [load(p, hotpixel_map, raw_wb)[0] for p in paths]
+    return hdr_merge(imgs, do_align, progress)
+
+
+# ================================================================== panorama
+def _inner_rect(mask):
+    """Largest axis-aligned rectangle (x0, y0, x1, y1) inside a filled mask (shrinks the
+    worst edge until none of the rectangle's border is empty)."""
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
+        return 0, 0, mask.shape[1], mask.shape[0]
+    x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    for _ in range(4 * max(mask.shape)):
+        sub = mask[y0:y1, x0:x1]
+        if sub.size == 0:
+            break
+        edges = {"top": 1 - sub[0].mean(), "bottom": 1 - sub[-1].mean(),
+                 "left": 1 - sub[:, 0].mean(), "right": 1 - sub[:, -1].mean()}
+        worst = max(edges, key=edges.get)
+        if edges[worst] <= 0.0:
+            break
+        if worst == "top":
+            y0 += 1
+        elif worst == "bottom":
+            y1 -= 1
+        elif worst == "left":
+            x0 += 1
+        else:
+            x1 -= 1
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            break
+    return int(x0), int(y0), int(x1), int(y1)
+
+
+PANO_MODES = {"Panorama (camera turned)": "pano", "Flat scan / mosaic (camera moved)": "scans"}
+
+
+def pano_stitch(imgs, mode="pano", crop=True):
+    """Overlapping photos (float RGB) -> one panorama. Returns (float RGB, notes)."""
+    if len(imgs) < 2:
+        raise ValueError("choose at least two overlapping photos")
+    u8 = [np.ascontiguousarray((np.clip(im, 0, 1) * 255 + 0.5).astype(np.uint8)[..., ::-1]) for im in imgs]
+    st = cv2.Stitcher_create(cv2.Stitcher_SCANS if mode == "scans" else cv2.Stitcher_PANORAMA)
+    status, pano = st.stitch(u8)
+    if status != cv2.Stitcher_OK or pano is None:
+        why = {getattr(cv2, "Stitcher_ERR_NEED_MORE_IMGS", 1): "not enough overlap found between the photos "
+               "(they need roughly a third in common, with some detail)",
+               getattr(cv2, "Stitcher_ERR_HOMOGRAPHY_EST_FAIL", 2): "the photos' shared details couldn't be matched",
+               getattr(cv2, "Stitcher_ERR_CAMERA_PARAMS_ADJUST_FAIL", 3): "the camera positions couldn't be worked out"}
+        raise ValueError("Panorama failed: " + why.get(status, f"stitching error {status}") +
+                         (". For photos taken by moving the camera sideways, try 'Flat scan / mosaic'."
+                          if mode == "pano" else ""))
+    out = pano[..., ::-1].astype(np.float32) / 255.0
+    notes = [f"Stitched {len(imgs)} photos: {out.shape[1]} x {out.shape[0]} px"]
+    if crop:
+        filled = (pano.max(2) > 0).astype(np.uint8)
+        filled = cv2.erode(filled, np.ones((3, 3), np.uint8))
+        x0, y0, x1, y1 = _inner_rect(filled.astype(bool))
+        out = out[y0:y1, x0:x1]
+        notes.append(f"cropped to {out.shape[1]} x {out.shape[0]} px (no empty corners)")
+    return np.ascontiguousarray(out), notes
+
+
+def pano_run(paths, hotpixel_map=None, mode="pano", crop=True, raw_wb="as-shot"):
+    imgs = [load(p, hotpixel_map, raw_wb)[0] for p in paths]
+    return pano_stitch(imgs, mode, crop)

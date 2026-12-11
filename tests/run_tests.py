@@ -317,6 +317,60 @@ def _():
     return "; ".join(notes) or "with sound via ffmpeg"
 
 
+@check("develop selected: JPEG quality, smaller size, 2 at a time, NDVI legend, video trim")
+def _():
+    from unveil import batch as BT
+    from unveil import video as V
+    d = TMP / "batch2"
+    d.mkdir(exist_ok=True)
+    entries = []
+    for i in range(4):
+        f = d / f"IMG_{i:04d}.JPG"
+        cv2.imwrite(str(f), cv2.cvtColor(scene(900, 600, 40 + i), cv2.COLOR_RGB2BGR))
+        entries.append({"path": f, "twin": None, "outputs": [], "tag": ""})
+    ndvi = next(p for p in C.BUILTIN_PRESETS if p["name"].startswith("NDVI"))
+    cur = {"params": C.default_params(), "steps": copy.deepcopy(ndvi["steps"]), "look": ndvi["name"],
+           "raw_wb": "As shot (camera)", "engine": "Unveil (fast)"}
+    out = d / "Color"
+    todo, _ = BT.plan(entries, cur, BT.CURRENT_ALL, out_dir=out, ext=".jpg", long_edge=600)
+    assert all(o.stem.endswith("_600px") for _, _, o in todo), [o.name for _, _, o in todo]
+    order = []
+    done, failed = BT.develop_many(todo, workers=2, quality=70, long_edge=600,
+                                   progress=lambda i, n, src, err: order.append(i))
+    assert not failed and len(done) == 4 and order == [1, 2, 3, 4], (failed, order)
+    assert [Path(x).name for x in done] == [o.name for _, _, o in todo], "results out of order"
+    img = cv2.imread(str(done[0]))
+    assert img.shape[:2] == (400, 600), img.shape
+    leg = done[0].with_name(done[0].stem + "_legend.png")
+    assert leg.is_file() and cv2.imread(str(leg)).shape[1] == 800, "no NDVI legend"
+    big, _ = BT.plan(entries[:1], cur, BT.CURRENT_ALL, out_dir=d / "q95", ext=".jpg", long_edge=600)
+    BT.develop_many(big, quality=95, long_edge=600)
+    assert big[0][2].stat().st_size > done[0].stat().st_size, "quality setting ignored"
+    # a video saved from frame 10 to 29: 20 frames, with the content of those frames
+    src = d / "DSC_0951.AVI"
+    w, h, n = 320, 240, 48
+    vw = cv2.VideoWriter(str(src), cv2.VideoWriter_fourcc(*"MJPG"), 24, (w, h))
+    for i in range(n):
+        f = np.zeros((h, w, 3), np.uint8)
+        f[:] = (5 * i, 5 * i, 5 * i)
+        vw.write(f)
+    vw.release()
+    steps = C.build_steps(C.default_params(), [])
+    ctx = C.measure(steps, V.analysis_strip(src), w)
+    cut = d / "cut.avi"
+    real = V.ffmpeg
+    V.ffmpeg = lambda: None
+    try:
+        V.export(src, cut, steps, ctx, trim=(10, 29))
+    finally:
+        V.ffmpeg = real
+    got = V.info(cut)
+    assert abs(got["frames"] - 20) <= 1, got
+    first = float(V.read_frame(cut, 0).mean())
+    assert abs(first - 50) < 8, first
+    return f"4 photos 2 at a time, 600 px JPEGs, legend PNG; video cut to {got['frames']} frames"
+
+
 @check("darktable: settings file matches Darktable 5.6.2's own layout")
 def _():
     from unveil import darktable as DT
@@ -1490,6 +1544,353 @@ def _():
     b2 = FM.op_grain(pic[50:150, 100:300], {"full_width": 500, "scale": 1.0, "origin": (100, 50)})
     assert np.abs(a[50:150, 100:300] - b2).max() < 1e-5, "grain must stay put in a crop"
     return f"green {np.round(g, 2)}, blue {np.round(b, 2)}"
+
+
+@check("brush masks: painted where drawn, erase works, follow a crop, same in strips")
+def _():
+    img = (C.to_float(scene(800, 600, 19)) * 0.6 + 0.2).astype(np.float32)
+    u16 = (img * 65535).astype(np.uint16)
+    strokes = [{"pts": [[-300, 0], [-100, 0], [100, 0]], "r": 40, "feather": 0.4, "strength": 1.0},
+               {"pts": [[-100, 0]], "r": 30, "feather": 0.1, "strength": 1.0, "erase": True}]
+    adj = {"name": "b", "on": True, "shapes": [{"type": "brush", "strokes": strokes}], "exposure": 1.0}
+    p = dict(C.default_params(), local=[adj], spots_ref=[800, 600])
+    steps = C.build_steps(p)
+    ctx = C.measure(steps, cv2.resize(img, (400, 300)), 800)
+    ctx.update(C.mask_context(p, 800, 600))
+    out = C.render_full(u16, steps, ctx, rows=70)
+    src = C.to_float(u16)
+    assert out[300, 150].mean() > src[300, 150].mean() + 0.1, "painted stroke brightened"
+    assert abs(out[300, 300].mean() - src[300, 300].mean()) < 0.01, "erased part untouched"
+    assert abs(out[100, 400].mean() - src[100, 400].mean()) < 0.01, "outside untouched"
+    whole = C.run_steps(src, steps, dict(ctx, scale=1.0, full_width=800, origin=(0, 0)))
+    assert float(np.abs(whole - out).max()) < 1e-4
+    pc = dict(p, crop=[0.0, 0.25, 0.5, 0.75])
+    work = C.prepare(u16, pc)
+    ctx2 = C.measure(C.build_steps(pc), cv2.resize(C.to_float(work), (200, 150)), work.shape[1])
+    ctx2.update(C.mask_context(pc, 800, 600))
+    out2 = C.render_full(work, C.build_steps(pc), ctx2)
+    assert abs(out2[150, 150].mean() - out[300, 150].mean()) < 0.01, "brush follows the crop"
+
+
+@check("develop tab: brush tool paints, erases, undoes, keeps strokes per photo (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+
+    def wait(cond, secs=30):
+        t = time.time()
+        while time.time() - t < secs:
+            app.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+    d = TMP / "devbrush"
+    d.mkdir(exist_ok=True)
+    f = d / "BRUSH_01.png"
+    cv2.imwrite(str(f), cv2.cvtColor(scene(900, 600, 23), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    try:
+        dv = w.develop
+        dv.load(f)
+        assert wait(lambda: not dv.loading and dv.base is not None)
+        dv.add_adjustment("brush")
+        assert dv.canvas.tool is dv.brush_tool and dv.paint_btn.isChecked()
+        assert dv.brush_radius_view() > 1
+        dv.brush_stroke_done([(100, 300), (250, 300), (400, 310)], False)
+        dv.brush_stroke_done([(250, 300)], True)
+        sh = dv._brush_shape()
+        assert sh and len(sh["strokes"]) == 2 and sh["strokes"][1]["erase"]
+        assert abs(sh["strokes"][0]["pts"][0][0] - (100 - 450)) < 2, sh["strokes"][0]["pts"][0]
+        dv.brush_undo()
+        assert len(dv._brush_shape()["strokes"]) == 1
+        dv._adj_slider("exposure", 1.0, False)
+        dv.show_mask_chk.setChecked(True)
+        assert wait(lambda: dv.src is not None)
+        dv.toggle_brush_tool(False)
+        assert dv.canvas.tool is None and not dv.paint_btn.isChecked()
+        dv.brush_clear()
+        assert dv._brush_shape() is None
+    finally:
+        w.develop.flush_settings()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
+@check("HDR merge and panorama: shadows and highlights kept, overlapping photos stitched")
+def _():
+    from unveil import combine as CB
+    base = C.to_linear(C.to_float(scene(600, 400, 5)))
+    ramp = np.exp(np.linspace(np.log(0.03), np.log(6), 600, dtype=np.float32))[None, :, None]
+    rad = base * ramp
+    frames = []
+    for ev, sh in ((-2, (3, -2)), (0, (0, 0)), (2, (-4, 3))):
+        f = cv2.warpAffine(np.clip(rad * 2.0 ** ev, 0, 1), np.float32([[1, 0, sh[0]], [0, 1, sh[1]]]), (600, 400),
+                           borderMode=cv2.BORDER_REFLECT)
+        frames.append(C.to_gamma(f))
+    out, notes = CB.hdr_merge([frames[2], frames[0], frames[1]])          # any order
+    clipped = lambda x: float((x.max(2) > 0.99).mean())
+    assert clipped(out) < 0.3 * clipped(frames[1]), (clipped(out), clipped(frames[1]))
+    g = lambda x: float(np.std(x[60:340, 20:130].mean(2) - cv2.GaussianBlur(x[60:340, 20:130].mean(2), (0, 0), 3)))
+    assert g(out) > g(frames[0]) * 1.5, "shadow detail from the bright frame"
+    assert sum("lined up (match" in n for n in notes) == 2, notes
+    big = C.to_float(scene(1500, 500, 12))
+    pano, pn = CB.pano_stitch([big[:, 0:700], big[:, 400:1100], big[:, 800:1500]], "scans")
+    assert pano.shape[1] > 1300 and pano.shape[0] > 430, pano.shape
+    return f"clipped {clipped(frames[1]) * 100:.0f}% -> {clipped(out) * 100:.1f}%, panorama {pano.shape[1]}x{pano.shape[0]}"
+
+
+@check("develop tab: video start/end kept with its settings, Apply to more photos, smooth dragging (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil import develop_store as DS
+    from unveil.app import MainWindow
+
+    def wait(cond, secs=30):
+        t = time.time()
+        while time.time() - t < secs:
+            app.processEvents()
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+    d = TMP / "devtrim"
+    d.mkdir(exist_ok=True)
+    src = d / "DSC_0960.AVI"
+    vw = cv2.VideoWriter(str(src), cv2.VideoWriter_fourcc(*"MJPG"), 24, (320, 240))
+    for i in range(48):
+        vw.write(np.full((240, 320, 3), 4 * i, np.uint8))
+    vw.release()
+    ph = d / "IMG_0100.png"
+    cv2.imwrite(str(ph), cv2.cvtColor(scene(600, 400, 3), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    try:
+        dv = w.develop
+        dv.load(src)
+        assert wait(lambda: not dv.loading and dv.is_video())
+        dv.vid_slider.setValue(12)
+        dv._set_trim(0)
+        dv.vid_slider.setValue(30)
+        dv._set_trim(1)
+        assert dv.trim() == [12, 30] and "saves" in dv.trim_lbl.text(), dv.trim()
+        dv.flush_settings()
+        assert (DS.get(src) or {}).get("trim") == [12, 30], DS.get(src)
+        dv.load(ph)
+        assert wait(lambda: not dv.loading and not dv.is_video())
+        assert dv.trim() is None
+        dv._trims.clear()
+        dv.load(src)
+        assert wait(lambda: not dv.loading and dv.is_video())
+        assert dv.trim() == [12, 30], "the cut wasn't remembered"
+        dv._set_trim(None)
+        assert dv.trim() is None
+        # Apply to more photos: nothing selected -> the Library opens on the photo's folder
+        dv.load(ph)
+        assert wait(lambda: not dv.loading and dv.src is not None)
+        w.library.grid.clearSelection()
+        dv.batch_more()
+        assert w.library.folder == d
+        # dragging stays smooth: slow quick previews get coarser, quick ones finer again
+        dv._quick_q = 2
+        dv._adapt_quick(0.2)
+        dv._adapt_quick(0.2)
+        assert dv._quick_q == 4, dv._quick_q
+        dv._adapt_quick(0.08)
+        assert dv._quick_q == 4, "flapped back too soon"
+        dv._adapt_quick(0.01)
+        dv._adapt_quick(0.01)
+        assert dv._quick_q == 2, dv._quick_q
+    finally:
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
+@check("combine tab: HDR and panorama sections save a photo (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+    d = TMP / "multi"
+    d.mkdir(exist_ok=True)
+    big = scene(1200, 400, 31)
+    pano_files, hdr_files = [], []
+    for i, (a, b) in enumerate(((0, 560), (320, 880), (640, 1200))):
+        f = d / f"PANO_{i}.png"
+        cv2.imwrite(str(f), cv2.cvtColor(big[:, a:b], cv2.COLOR_RGB2BGR))
+        pano_files.append(str(f))
+    for i, g in enumerate((0.35, 1.0, 2.4)):
+        f = d / f"HDR_{i}.png"
+        cv2.imwrite(str(f), cv2.cvtColor(np.clip(big[:, :560].astype(np.float32) * g, 0, 255).astype(np.uint8),
+                                         cv2.COLOR_RGB2BGR))
+        hdr_files.append(str(f))
+    w = MainWindow()
+    real = QtWidgets.QFileDialog.getSaveFileName
+    try:
+        cb = w.combine
+        for key, files in (("hdr", hdr_files), ("pano", pano_files)):
+            out = d / f"{key}_out.tif"
+            cb.multi[key]["list"].clear()
+            for f in files:
+                cb.multi[key]["list"].addItem(f)
+            if key == "pano":
+                cb.multi[key]["mode"].setCurrentText("Flat scan / mosaic (camera moved)")
+            QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, o=out, **k: (str(o), ""))
+            cb.run_multi(key)
+            t = time.time()
+            while cb.busy and time.time() - t < 60:
+                app.processEvents()
+                time.sleep(0.02)
+            assert out.is_file(), cb.multi[key]["notes"].text()
+    finally:
+        QtWidgets.QFileDialog.getSaveFileName = real
+        for m in w.combine.multi.values():
+            m["list"].clear()
+        w.combine._remember()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
+@check("night sky: dark and flat frames remove warm pixels, amp glow and vignetting")
+def _():
+    import ir_astro as AS
+    h, w = 400, 600
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    vig = (1 - 0.45 * (((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2) / 2)[..., None]
+    pattern = np.zeros((h, w, 3), np.float32)
+    pattern.reshape(-1, 3)[rng.integers(0, h * w, 200)] = 0.2
+    pattern += (0.02 * np.exp(-((xx - w) ** 2 + (yy - h) ** 2) / (2 * 100 ** 2)))[..., None]
+    fr = {}
+    for i in range(5):
+        sky = AS.synthetic_sky(w, h, seed=7, shift=(i * 2.0, -i * 1.5), noise=0.004, gradient=False)
+        fr[f"L{i}"] = np.clip(sky * vig + pattern + 0.003 + rng.normal(0, .002, sky.shape).astype(np.float32), 0, 1)
+        fr[f"D{i}"] = np.clip(pattern + 0.003 + rng.normal(0, .002, (h, w, 3)).astype(np.float32), 0, 1)
+        fr[f"F{i}"] = np.clip(0.6 * vig + rng.normal(0, .004, (h, w, 3)).astype(np.float32), 0, 1)
+    load = lambda k: C.to_gamma(fr[k])
+    L = [f"L{i}" for i in range(5)]
+    truth = AS.synthetic_sky(w, h, seed=7, noise=0.0, gradient=False)
+    plain = C.to_linear(AS.stack(L, load)[0])
+    out, notes = AS.stack(L, load, darks=[f"D{i}" for i in range(5)], flats=[f"F{i}" for i in range(5)])
+    cal = C.to_linear(out)
+    corner = lambda x: float(np.median(x[15:80, 15:80, 1]) / np.median(truth[15:80, 15:80, 1]))
+    assert corner(plain) < 0.85 and abs(corner(cal) - 1) < 0.05, (corner(plain), corner(cal))
+    glow = float(np.median(cal[-60:-15, -60:-15, 0] - truth[-60:-15, -60:-15, 0]))
+    assert abs(glow) < 0.002, glow
+    assert "dark frames subtracted" in notes[0] and "flats" in notes[0], notes[0]
+    return f"corners {corner(plain):.2f} -> {corner(cal):.2f} of true brightness"
+
+
+@check("library: similar photos grouped, sharpest picked, different scenes kept apart")
+def _():
+    from unveil import library as LB
+    imgs = {}
+    for k in range(4):
+        b = scene(600, 400, 50 + k)
+        imgs[f"s{k}_a"] = b
+        M = np.float32([[1, 0, 5], [0, 1, -3]])
+        imgs[f"s{k}_b"] = cv2.GaussianBlur(cv2.warpAffine(b, M, (600, 400), borderMode=cv2.BORDER_REFLECT), (0, 0), 2)
+        imgs[f"s{k}_c"] = np.clip(b.astype(np.int16) + 15, 0, 255).astype(np.uint8)
+    for k in range(12):
+        imgs[f"u{k}"] = scene(600, 400, 80 + k)
+    t = time.time()
+    gs = LB.similar_groups(list(imgs), lambda p: imgs[p])
+    secs = time.time() - t
+    got = sorted(sorted(d["path"] for d in g) for g in gs)
+    want = [[f"s{k}_a", f"s{k}_b", f"s{k}_c"] for k in range(4)]
+    assert got == want, got
+    for g in gs:
+        assert not g[0]["path"].endswith("_b") and g[-1]["path"].endswith("_b"), [(d["path"], d["sharp"]) for d in g]
+        assert sum(d["best"] for d in g) == 1
+    strict = LB.similar_groups(list(imgs), lambda p: imgs[p], "Identical or near-identical")
+    assert all(len(g) <= 3 for g in strict)
+    return f"{len(gs)} sets in {len(imgs)} photos, {secs:.2f} s"
+
+
+@check("library tab: find similar photos and reject all but the sharpest (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil import library as LB
+    from unveil.app import MainWindow
+    d = TMP / "similar"
+    d.mkdir(exist_ok=True)
+    b = scene(600, 400, 61)
+    shots = {"DSC_1001.jpg": b, "DSC_1002.jpg": cv2.GaussianBlur(b, (0, 0), 2.2),
+             "DSC_1003.jpg": np.clip(b.astype(np.int16) + 12, 0, 255).astype(np.uint8),
+             "DSC_1004.jpg": scene(600, 400, 62)}
+    for n, im in shots.items():
+        cv2.imwrite(str(d / n), cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    real = QtWidgets.QMessageBox.question
+    try:
+        lib = w.library
+        lib.open_folder(d)
+        t = time.time()
+        while len(getattr(lib, "entries", [])) < 4 and time.time() - t < 30:
+            app.processEvents()
+            time.sleep(0.02)
+        lib.find_similar()
+        t = time.time()
+        while (lib.sim_busy or not lib.sim) and time.time() - t < 60:
+            app.processEvents()
+            time.sleep(0.02)
+        assert len(lib.sim_groups) == 1 and len(lib.sim_groups[0]) == 3, lib.sim_lbl.text()
+        assert lib.show_box.currentText().startswith("Similar") and len(lib.view) == 3
+        QtWidgets.QMessageBox.question = staticmethod(lambda *a, **k: QtWidgets.QMessageBox.Yes)
+        lib.grid.clearSelection()
+        lib.reject_similar()
+        rated = {n: LB.read_sidecar(d / n)[0] for n in shots}
+        assert sum(1 for v in rated.values() if v == -1) == 2 and rated["DSC_1002.jpg"] == -1, rated
+        assert rated["DSC_1004.jpg"] != -1, rated
+        assert all((d / n).is_file() for n in shots)
+    finally:
+        QtWidgets.QMessageBox.question = real
+        w.library.show_box.setCurrentIndex(0)
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return f"kept {[n for n, v in rated.items() if v != -1]}"
+
+
+@check("every built-in look copes with black, white, flat, dark and tiny photos")
+def _():
+    import warnings
+    imgs = {"black": np.zeros((40, 60, 3), np.float32), "white": np.ones((40, 60, 3), np.float32),
+            "tiny": np.random.default_rng(0).random((3, 2, 3)).astype(np.float32),
+            "1 px": np.full((1, 1, 3), 0.4, np.float32), "grey": np.full((50, 50, 3), 0.5, np.float32),
+            "dark": np.random.default_rng(2).random((64, 96, 3)).astype(np.float32) * 0.01}
+    bad = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for pr in C.BUILTIN_PRESETS:
+            p = C.merge_params(pr.get("params") or {})
+            steps = C.build_steps(p, pr.get("steps") or [], 1.0)
+            for k, im in imgs.items():
+                try:
+                    ctx = C.measure(steps, im, im.shape[1], C.mask_context(p, im.shape[1], im.shape[0], None))
+                    out = C.render_full((im * 65535).astype(np.uint16), steps, ctx)
+                    assert np.isfinite(out).all() and out.min() >= -1e-4 and out.max() <= 1 + 1e-4
+                except Exception as e:
+                    bad.append(f"{pr['name'][:40]} / {k}: {type(e).__name__} {str(e)[:60]}")
+    assert not bad, "; ".join(bad[:6])
+    return f"{len(C.BUILTIN_PRESETS)} looks x {len(imgs)} photos"
 
 
 @check("hot-pixel engine: fingerprint and cleaning history")

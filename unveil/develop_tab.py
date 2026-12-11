@@ -170,6 +170,7 @@ class DevelopTab(QtWidgets.QWidget):
         self.provisional = False
         self.load_token = 0
         self._pcache = {}
+        self._quick_q = 2                # while dragging: preview drawn at 1/q resolution (2-4, adapts)
         self.src_ver = 0                 # bumped whenever the photo being shown changes
         self.dt_ev = 0.0                 # exposure Darktable already applied to self.src
         self.family = None               # filter family of the photo (from its Library tag)
@@ -202,6 +203,7 @@ class DevelopTab(QtWidgets.QWidget):
         self.spot_tool = DTL.SpotTool(self)
         self.crop_tool = DTL.CropTool(self)
         self.mask_tool = DTL.MaskTool(self)
+        self.brush_tool = DTL.BrushTool(self)
         self._shape_preview = None
         self._build()
         threading.Thread(target=self._render_loop, daemon=True, name="develop-render").start()
@@ -263,6 +265,13 @@ class DevelopTab(QtWidgets.QWidget):
         self.vid_lbl = hint("", wrap=False)
         self.vid_lbl.setMinimumWidth(130)
         vl.addWidget(self.vid_lbl)
+        vl.addWidget(button("Start here", lambda: self._set_trim(0), "Saving the video starts at this frame"))
+        vl.addWidget(button("End here", lambda: self._set_trim(1), "Saving the video ends at this frame"))
+        self.trim_clear_btn = button("Whole video", lambda: self._set_trim(None), "Save the whole video again")
+        vl.addWidget(self.trim_clear_btn)
+        self.trim_lbl = hint("", wrap=False)
+        vl.addWidget(self.trim_lbl)
+        self._trims = {}                 # video path -> [first frame, last frame] kept when saving
         self.vid_row.setVisible(False)
         ll.addWidget(self.vid_row)
         self.vid_timer = QtCore.QTimer(self)
@@ -600,11 +609,34 @@ class DevelopTab(QtWidgets.QWidget):
         s.row(button("+ Gradient", lambda: self.add_adjustment("gradient"),
                      "New adjustment: drag on the photo from where it's full strength to where it ends"),
               button("+ Ellipse", lambda: self.add_adjustment("ellipse"), "New adjustment: drag out from the centre"),
-              button("+ Range only", lambda: self.add_adjustment(None),
-                     "New adjustment chosen only by colour or brightness (e.g. the sky's blue channel)"), None)
-        s.row(button("Add shape", self.add_shape_menu, "Add another gradient or ellipse to this adjustment"),
+              button("+ Brush", lambda: self.add_adjustment("brush"), "New adjustment: paint where it applies"),
+              None)
+        s.row(button("+ Range only", lambda: self.add_adjustment(None),
+                     "New adjustment chosen only by colour or brightness (e.g. the sky's blue channel)"),
+              button("Add shape", self.add_shape_menu, "Add a gradient, ellipse or brush strokes to this adjustment"),
               button("Edit shapes", self.toggle_mask_tool, "Drag the shapes' handles on the photo"),
               button("Delete", self.delete_adjustment, "Remove this adjustment"), None)
+        st = core.load_state()
+        self.paint_btn = button("Paint", self.toggle_brush_tool,
+                                "Paint this adjustment's mask: left-drag paints, right-drag erases, [ ] size, "
+                                "X erase, Ctrl+Z undo, Esc ends")
+        self.paint_btn.setCheckable(True)
+        self.erase_chk = QtWidgets.QCheckBox("Erase")
+        self.erase_chk.setToolTip("Paint away the mask instead (or hold the right mouse button; X switches)")
+        s.row(self.paint_btn, self.erase_chk,
+              button("Undo stroke", self.brush_undo, "Take back the last brush stroke (Ctrl+Z)"),
+              button("Clear brush", self.brush_clear, "Remove all brush strokes of this adjustment"), None)
+        self.brush_size_row = _tip(SliderRow(s, "Brush size", 0.2, 25, float(st.get("brush_size", 3.0)), "{:.1f}%", 3.0,
+                                             0.1), "Brush radius, in % of the photo's width ([ and ] while painting)")
+        self.brush_size_row.moved.connect(lambda v: self.canvas.update())
+        self.brush_size_row.done.connect(lambda v: core.save_state({"brush_size": float(v)}))
+        self.brush_soft_row = _tip(SliderRow(s, "  softness", 0, 100, float(st.get("brush_soft", 50)), "{:.0f}%", 50.0),
+                                   "How soft the brush's edge is")
+        self.brush_soft_row.moved.connect(lambda v: self.canvas.update())
+        self.brush_soft_row.done.connect(lambda v: core.save_state({"brush_soft": float(v)}))
+        self.brush_flow_row = _tip(SliderRow(s, "  strength", 5, 100, float(st.get("brush_flow", 100)), "{:.0f}%", 100.0),
+                                   "How strongly each stroke applies the adjustment (low: build it up)")
+        self.brush_flow_row.done.connect(lambda v: core.save_state({"brush_flow": float(v)}))
         self.show_mask_chk = QtWidgets.QCheckBox("Show mask (red)")
         self.show_mask_chk.toggled.connect(lambda _: self.request(True))
         self.inv_chk = QtWidgets.QCheckBox("Invert")
@@ -673,6 +705,9 @@ class DevelopTab(QtWidgets.QWidget):
         self.gimp_btn = button("Send to GIMP", self.send_to_gimp,
                                "Save a 16-bit TIFF with this look in <output>/GIMP and open it in GIMP")
         s.row(self.save_btn, self.gimp_btn, None)
+        s.row(button("Apply to more photos...", self.batch_more,
+                     "Give photos selected in the Library tab these settings and save them (Develop selected); "
+                     "with none selected, the Library opens on this photo's folder so you can pick them"), None)
         self.layers_chk = QtWidgets.QCheckBox("Send to GIMP with layers")
         self.layers_chk.setChecked(bool(core.load_state().get("gimp_layers", False)))
         self.layers_chk.toggled.connect(lambda on: core.save_state({"gimp_layers": bool(on)}))
@@ -1027,13 +1062,19 @@ class DevelopTab(QtWidgets.QWidget):
         return {"params": copy.deepcopy(self.params), "steps": copy.deepcopy(self.action_steps),
                 "action_label": self.action_label, "look": self.preset_box.currentText(),
                 "raw_wb": self.rawwb_box.currentText(), "engine": self.engine_box.currentText(),
-                "highlights": self.hl_box.currentText()}
+                "highlights": self.hl_box.currentText(), "trim": copy.deepcopy(self.trim())}
 
-    def _apply_snapshot(self, d):
-        """Put a saved edit back into the controls (no reload, no preview)."""
+    def _apply_snapshot(self, d, path=None):
+        """Put a saved edit back into the controls (no reload, no preview). path: the
+        photo or video the edit belongs to (its own saved video cut comes back too)."""
         self.params = C.merge_params(copy.deepcopy(d.get("params") or {}))
         self.action_steps = copy.deepcopy(d.get("steps") or [])
         self.action_label = d.get("action_label", "")
+        if path is not None:
+            if d.get("trim"):
+                self._trims[str(Path(path))] = list(d["trim"])
+            else:
+                self._trims.pop(str(Path(path)), None)
         look = d.get("look")
         if look and self.preset_box.findText(look) >= 0:
             self.preset_box.setCurrentText(look)
@@ -1248,7 +1289,7 @@ class DevelopTab(QtWidgets.QWidget):
             self._suspend_autosave = True
             restored = DS.get(path)
             if restored:
-                self._apply_snapshot(restored)
+                self._apply_snapshot(restored, path)
             elif fresh:                               # e.g. back from GIMP: its look is already baked in
                 self._reset_look_params()
         if not keep_view:
@@ -1428,6 +1469,7 @@ class DevelopTab(QtWidgets.QWidget):
             self.vid_slider.setValue(info["frame"])
             self.vid_slider.blockSignals(False)
             self._vid_label(info["frame"])
+            self._show_trim()
         else:
             self._info_base = (info['name'], bits, rep.replace(f", cropped from {self.base.shape[1]} x {self.base.shape[0]}", ""))
             self._set_info(f"{info['name']}  -  {w} x {h}, {bits}-bit{rep}")
@@ -1445,6 +1487,27 @@ class DevelopTab(QtWidgets.QWidget):
         self.request(True)
         if self._dt_active() and abs(float(self.params.get("exposure", 0)) - self.dt_ev) > 1e-3:
             self.dt_timer.start()                 # exposure moved while Darktable was rendering
+
+    def batch_more(self):
+        from . import batch as BT
+        lib = getattr(self.main, "library", None)
+        if lib is None:
+            return
+        if self.src is None:
+            QtWidgets.QMessageBox.information(self, "Apply to more photos", "Open a photo first.")
+            return
+        cur = str(Path(self.src_info["path"]))
+        sel = [e for e in lib._selected()
+               if cur not in (str(e["path"]), str(e.get("twin") or ""), *map(str, e.get("outputs") or []))]
+        if sel:
+            lib.batch_dialog(sel, mode=BT.CURRENT_ALL)
+            return
+        folder = Path(cur).parent
+        if folder.is_dir():
+            lib.open_folder(folder)
+        self.main.tabs.setCurrentWidget(lib)
+        self.status.emit("Select the photos to give this look (Shift+click, Ctrl+A for all), then "
+                         "'Develop selected...' - or come back and press 'Apply to more photos...' again.")
 
     def save_dialog(self):
         if self._video_stop is not None:           # the button reads "Stop video export" meanwhile
@@ -1530,6 +1593,41 @@ class DevelopTab(QtWidgets.QWidget):
         s = pos / fps
         self.vid_lbl.setText(f"{int(s // 60)}:{s % 60:04.1f}  (frame {pos + 1} of {m.get('frames', 0)})")
 
+    def _cur_path(self):
+        return str(Path(self.src_info["path"])) if getattr(self, "src_info", None) else ""
+
+    def trim(self):
+        """[first, last] frame to save of the open video, or None for all of it."""
+        return self._trims.get(self._cur_path()) if self.is_video() else None
+
+    def _set_trim(self, which):
+        if not self.is_video():
+            return
+        n = (self.src_info.get("video") or {}).get("frames", 0)
+        key = self._cur_path()
+        if which is None:
+            self._trims.pop(key, None)
+        else:
+            t = list(self._trims.get(key) or [0, max(0, n - 1)])
+            t[which] = self.vid_slider.value()
+            if t[0] > t[1]:                          # start after the end (or the other way): move the other
+                t[1 - which] = t[which]
+            self._trims[key] = t
+        self._show_trim()
+        self.autosave_timer.start()
+
+    def _show_trim(self):
+        t = self.trim()
+        m = (self.src_info.get("video") or {}) if getattr(self, "src_info", None) else {}
+        fps = m.get("fps") or 24
+        if not t:
+            self.trim_lbl.setText("")
+            self.trim_clear_btn.setEnabled(False)
+            return
+        f = lambda k: f"{int(k / fps // 60)}:{k / fps % 60:04.1f}"
+        self.trim_lbl.setText(f"saves {f(t[0])}-{f(t[1] + 1)} ({(t[1] - t[0] + 1) / fps:.1f} s)")
+        self.trim_clear_btn.setEnabled(True)
+
     def _vid_slider_moved(self, pos):
         if self.is_video():
             self._vid_label(pos)
@@ -1596,12 +1694,15 @@ class DevelopTab(QtWidgets.QWidget):
         self.gimp_btn.setEnabled(False)
         core.alog(f"Develop: saving video {src} -> {f}")
         n = (self.src_info.get("video") or {}).get("frames", 0)
+        trim = self.trim()
+        if trim:
+            n = trim[1] - trim[0] + 1
         self.status.emit(f"Saving the video ({n} frames)...")
 
         def work():
             t0 = time.time()
             try:
-                note = V.export(src, f, steps, ctx, stop=stop,
+                note = V.export(src, f, steps, ctx, stop=stop, trim=trim,
                                 progress=lambda d, n_: self.bridge.message.emit("video_progress", (d, n_, t0)))
                 self.bridge.message.emit("video_saved", (f, note, time.time() - t0))
             except Exception as e:
@@ -1640,6 +1741,7 @@ class DevelopTab(QtWidgets.QWidget):
         if f.resolve() == src.resolve():
             f = out_dir / f"{stem}_{look}_2{ext}"
         job = self._save_job()
+        job["legend"] = False                     # GIMP gets just the photo
         self.gimp_btn.setEnabled(False)
         self._saving = str(f)
 
@@ -1670,11 +1772,14 @@ class DevelopTab(QtWidgets.QWidget):
         from . import batch as BT
         p = job["params"]
         extras = LN.prepare_extras(p, job.get("meta") or {})
+        info = {}
         out = BT.render(job["base"], p, job.get("action_steps") or [], job.get("src") or src,
                         job.get("headroom", 1.0), meta=job.get("meta") or {}, dust=job["dust"],
-                        progress=progress, extras=extras)
+                        progress=progress, extras=extras, info=info)
         if f.suffix.lower() != ".ora":
             C.save_result(f, out, src)
+            if job.get("legend", True):
+                BT.save_legends(f, info)
             return
         stages = {}
         work = C.prepare(job["base"], p, job["dust"], extras, stages)
@@ -1937,6 +2042,7 @@ class DevelopTab(QtWidgets.QWidget):
         if on:
             if self.crop_mode:
                 self._leave_crop_mode()
+            self._brush_btn_off()
             self.canvas.set_tool(self.spot_tool)
             self.canvas.setFocus()
             self.status.emit("Click each spot to remove it. Shift+drag pans, [ ] size, right-click removes, "
@@ -2069,6 +2175,7 @@ class DevelopTab(QtWidgets.QWidget):
             R.auto_crop(W, H_, ang, ar, self._persp()) if (abs(ang) > 1e-3 or self._persp() or
                                                            (ar and abs(ar - W / H_) > 1e-3)) else [0, 0, 1, 1])
         self.crop_mode = True
+        self._brush_btn_off()
         self.canvas.set_tool(self.crop_tool)
         self.canvas.setFocus()
         self.status.emit("Drag the box's corners or edges, or drag inside it. Done (or Esc) shows the result.")
@@ -2398,9 +2505,10 @@ class DevelopTab(QtWidgets.QWidget):
         self.inv_chk.blockSignals(True)
         self.inv_chk.setChecked(bool(a.get("invert")))
         self.inv_chk.blockSignals(False)
-        n = len(a.get("shapes") or [])
-        self.adj_lbl.setText(f"{n} shape{'s' if n != 1 else ''}" + (", colour range" if rng.get("channel", "none") != "none" else "")
-                             + (" - whole photo" if not n and rng.get("channel", "none") == "none" else "")
+        n = len([sh for sh in a.get("shapes") or [] if sh.get("type") != "brush"])
+        bs = sum(len(sh.get("strokes") or []) for sh in a.get("shapes") or [] if sh.get("type") == "brush")
+        self.adj_lbl.setText(f"{n} shape{'s' if n != 1 else ''}" + (f", {bs} brush stroke{'s' if bs != 1 else ''}" if bs else "") + (", colour range" if rng.get("channel", "none") != "none" else "")
+                             + (" - whole photo" if not n and not bs and rng.get("channel", "none") == "none" else "")
                              + ". Double-click the name to rename. Shift+drag pans while editing.")
 
     def _adj_selected(self, row):
@@ -2423,7 +2531,7 @@ class DevelopTab(QtWidgets.QWidget):
             return
         self._ref_scale()
         n = len(self._adjs()) + 1
-        name = {"gradient": "Gradient", "ellipse": "Ellipse"}.get(shape, "Range") + f" {n}"
+        name = {"gradient": "Gradient", "ellipse": "Ellipse", "brush": "Brush"}.get(shape, "Range") + f" {n}"
         a = {"name": name, "on": True, "shapes": [], "range": {"channel": "none", "lo": 0.0, "hi": 1.0, "feather": 0.1},
              "invert": False, "opacity": 100, "mask_blur": 0}
         if shape is None:
@@ -2431,7 +2539,9 @@ class DevelopTab(QtWidgets.QWidget):
         self._adjs().append(a)
         self.selected_adj = len(self._adjs()) - 1
         self._fill_adj_list()
-        if shape:
+        if shape == "brush":
+            self.toggle_brush_tool(True)
+        elif shape:
             self._start_shape(shape)
         self.request(True)
 
@@ -2441,12 +2551,111 @@ class DevelopTab(QtWidgets.QWidget):
         m = QtWidgets.QMenu(self)
         m.addAction("Gradient", lambda: self._start_shape("gradient"))
         m.addAction("Ellipse", lambda: self._start_shape("ellipse"))
+        m.addAction("Brush strokes", lambda: self.toggle_brush_tool(True))
         m.exec(QtGui.QCursor.pos())
+
+    # ---- brush masks
+    def toggle_brush_tool(self, on=None):
+        on = self.paint_btn.isChecked() if on is None else bool(on)
+        if on and (self.base is None or self.is_video() or self._cur_adj() is None):
+            if on and self._cur_adj() is None and self.base is not None:
+                self.status.emit("Pick or add an adjustment first (+ Brush makes a new one).")
+            on = False
+        self.paint_btn.blockSignals(True)
+        self.paint_btn.setChecked(on)
+        self.paint_btn.blockSignals(False)
+        if on:
+            if self.crop_mode:
+                self._leave_crop_mode()
+            self.toggle_spot_tool(False)
+            self.mask_tool.adding = None
+            self.canvas.set_tool(self.brush_tool)
+            self.canvas.setFocus()
+            self.status.emit("Paint on the photo: left-drag paints, right-drag erases, [ ] size, X erase, "
+                             "Ctrl+Z undo, Shift+drag pans, Esc ends.")
+        elif self.canvas.tool is self.brush_tool:
+            self.canvas.set_tool(None)
+
+    def _brush_shape(self, create=False):
+        a = self._cur_adj()
+        if a is None:
+            return None
+        for sh in a.setdefault("shapes", []):
+            if sh.get("type") == "brush":
+                return sh
+        if not create:
+            return None
+        sh = {"type": "brush", "strokes": []}
+        a["shapes"].append(sh)
+        return sh
+
+    def brush_radius_view(self):
+        """Brush radius in preview (image) pixels."""
+        if self.base is None:
+            return 10.0
+        W, H_ = self._base_wh()
+        r_base = float(self.brush_size_row.value()) / 100.0 * W
+        (x0, y0), (x1, y1) = self._from_base([(W / 2, H_ / 2), (W / 2 + r_base, H_ / 2)])
+        return max(1.0, math.hypot(x1 - x0, y1 - y0))
+
+    def brush_softness(self):
+        return float(self.brush_soft_row.value()) / 100.0
+
+    def brush_erase(self):
+        return self.erase_chk.isChecked()
+
+    def brush_toggle_erase(self):
+        self.erase_chk.setChecked(not self.erase_chk.isChecked())
+        self.canvas.update()
+
+    def brush_size_change(self, f):
+        self.brush_size_row.set_value(min(25.0, max(0.2, float(self.brush_size_row.value()) * f)))
+        core.save_state({"brush_size": float(self.brush_size_row.value())})
+        self.canvas.update()
+
+    def brush_stroke_done(self, view_pts, erase):
+        if self.base is None or not view_pts:
+            return
+        _, k = self._ref_scale()
+        W, _H = self._base_wh()
+        r_store = float(self.brush_size_row.value()) / 100.0 * W / max(k, 1e-9)
+        pts = []
+        for x, y in view_pts:
+            q = self._store_pt(x, y)
+            if not pts or math.hypot(q[0] - pts[-1][0], q[1] - pts[-1][1]) >= r_store * 0.2:
+                pts.append([round(q[0], 1), round(q[1], 1)])
+        last = self._store_pt(*view_pts[-1])
+        if len(view_pts) > 1 and (pts[-1][0], pts[-1][1]) != (round(last[0], 1), round(last[1], 1)):
+            pts.append([round(last[0], 1), round(last[1], 1)])
+        sh = self._brush_shape(create=True)
+        if sh is None:
+            return
+        sh["strokes"].append({"pts": pts, "r": round(r_store, 2), "feather": round(self.brush_softness(), 3),
+                              "strength": round(float(self.brush_flow_row.value()) / 100.0, 3), "erase": bool(erase)})
+        self._show_adj()
+        self.request(True)
+
+    def brush_undo(self, *_):
+        sh = self._brush_shape()
+        if sh and sh.get("strokes"):
+            sh["strokes"].pop()
+            if not sh["strokes"]:
+                self._cur_adj()["shapes"].remove(sh)
+            self._show_adj()
+            self.request(True)
+
+    def brush_clear(self, *_):
+        sh = self._brush_shape()
+        if sh:
+            self._cur_adj()["shapes"].remove(sh)
+            self._show_adj()
+            self.request(True)
 
     def _start_shape(self, kind):
         if self.crop_mode:
             self._leave_crop_mode()
         self.toggle_spot_tool(False)
+        self._brush_btn_off()
         self.mask_tool.adding = kind
         self.canvas.set_tool(self.mask_tool)
         self.canvas.setFocus()
@@ -2463,9 +2672,15 @@ class DevelopTab(QtWidgets.QWidget):
         if self.crop_mode:
             self._leave_crop_mode()
         self.toggle_spot_tool(False)
+        self._brush_btn_off()
         self.mask_tool.adding = None
         self.canvas.set_tool(self.mask_tool)
         self.canvas.setFocus()
+
+    def _brush_btn_off(self):
+        self.paint_btn.blockSignals(True)
+        self.paint_btn.setChecked(False)
+        self.paint_btn.blockSignals(False)
 
     def delete_adjustment(self, *_):
         a = self._adjs()
@@ -2531,7 +2746,7 @@ class DevelopTab(QtWidgets.QWidget):
         return self._from_base([(q[0], q[1])])[0]
 
     def shape_to_view(self, sh):
-        if self.base is None:
+        if self.base is None or sh.get("type") == "brush":
             return dict(sh)
         if sh.get("type") == "gradient":
             x1, y1 = self._view_pt(sh["x1"], sh["y1"])
@@ -2728,7 +2943,8 @@ class DevelopTab(QtWidgets.QWidget):
 
     def request(self, full=True):
         """Ask for a new preview. While something is moving the preview is drawn
-        at half resolution; the full one follows when it stops."""
+        at half resolution (or coarser on slow looks, see _adapt_quick); the full one
+        follows when it stops."""
         if self.src is None:
             return
         z, ox, oy, cw, ch = self.canvas.view()
@@ -2785,7 +3001,7 @@ class DevelopTab(QtWidgets.QWidget):
         ctx.update(r.get("maskctx") or {})
         if r.get("nlf"):
             ctx["nlf"] = r["nlf"]
-        q = 2 if r["quick"] and min(cw, ch) > 300 else 1
+        q = self._quick_q if r["quick"] and min(cw, ch) > 300 else 1
         scale = min(z, 1.0) / q
         x0, y0 = r["ox"], r["oy"]
         vw, vh = min(w, cw / z), min(h, ch / z)
@@ -2906,6 +3122,17 @@ class DevelopTab(QtWidgets.QWidget):
             return out.copy()
         return self._run_range(out.copy(), steps, ctx, d, len(steps))
 
+    QUICK_SLOW = 0.10                       # seconds per frame while dragging: coarser above this
+
+    def _adapt_quick(self, secs):
+        """Keep dragging smooth on any photo, look and screen: when the quick previews take
+        too long draw them coarser (up to 1/4 size), when they're quick go back finer
+        (down to 1/2). The full preview follows as soon as the slider stops either way."""
+        if secs > self.QUICK_SLOW and self._quick_q < 4:
+            self._quick_q += 1
+        elif self._quick_q > 2 and secs * (self._quick_q / (self._quick_q - 1)) ** 2 < self.QUICK_SLOW * 0.6:
+            self._quick_q -= 1              # (the finer size would still be well under the limit)
+
     def _render_loop(self):
         while not self.closing:
             self.req_event.wait(0.5)
@@ -2919,7 +3146,10 @@ class DevelopTab(QtWidgets.QWidget):
             try:
                 t0 = time.time()
                 rgb, dx, dy = self._render(r)
-                self.bridge.message.emit("frame", (np_to_qimage(rgb), dx, dy, r["quick"], time.time() - t0))
+                secs = time.time() - t0
+                if r["quick"]:
+                    self._adapt_quick(secs)
+                self.bridge.message.emit("frame", (np_to_qimage(rgb), dx, dy, r["quick"], secs))
                 if not r["quick"]:
                     self._histogram(r)
             except Exception as e:
@@ -2958,7 +3188,7 @@ class DevelopTab(QtWidgets.QWidget):
             path, e = payload
             self.loading = False
             if self._baseline is not None and self._settings_path and str(path) != str(self._settings_path):
-                self._apply_snapshot(self._baseline)    # back to the photo still on screen
+                self._apply_snapshot(self._baseline, self._cur_path())    # back to the photo still on screen
             self._suspend_autosave = False
             if self.provisional:
                 self.provisional = False
@@ -3004,6 +3234,8 @@ class DevelopTab(QtWidgets.QWidget):
             elif self.canvas.tool is self.mask_tool:
                 self.mask_tool.adding = None
                 self.canvas.set_tool(None)
+            elif self.canvas.tool is self.brush_tool:
+                self.toggle_brush_tool(False)
             else:
                 self.toggle_spot_tool(False)
             return

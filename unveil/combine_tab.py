@@ -101,6 +101,17 @@ class CombineTab(QtWidgets.QWidget):
         self.stack_align = QtWidgets.QCheckBox("Line the frames up by their stars")
         self.stack_align.setChecked(st.get("stack_align", True))
         s.row(self.stack_align)
+        self.cal = {"darks": [f for f in st.get("stack_darks", []) if f], "flats": [f for f in st.get("stack_flats", []) if f]}
+        self.cal_lbl = hint("")
+        s.row(button("Dark frames...", lambda: self._cal_pick("darks"),
+                     "Optional: shots with the lens cap on at the same exposure, ISO and temperature - remove warm "
+                     "pixels and amp glow"),
+              button("Flat frames...", lambda: self._cal_pick("flats"),
+                     "Optional: shots of an evenly lit white surface (or the dusk sky through a white T-shirt) "
+                     "with the same lens, focus and aperture - remove vignetting and dust shadows"),
+              button("No calibration", self._cal_clear), None)
+        s.row(self.cal_lbl)
+        self._cal_show()
         self.stack_btn = accent(button("Stack and save...", self.run_stack))
         self.stack_stop = button("Stop", self._stack_cancel)
         self.stack_stop.setEnabled(False)
@@ -109,6 +120,18 @@ class CombineTab(QtWidgets.QWidget):
         s.row(self.stack_notes)
         panel.addWidget(s)
         self._stop_stack = False
+
+        # ---- HDR and panorama
+        self.multi = {}
+        self._multi_section(panel, st, "hdr", "HDR merge (bracketed exposures)",
+                            "Two or more shots of one scene at different exposures (e.g. -2, 0, +2 EV): "
+                            "detail in both the shadows and the bright sky, no tone-mapping look. Lined up "
+                            "automatically (hand-held is fine for small moves; moving people may ghost).",
+                            None, "Merge and save...")
+        self._multi_section(panel, st, "pano", "Panorama",
+                            "Overlapping photos (about a third in common), left to right or any order: "
+                            "stitched into one wide photo, empty corners cropped away.",
+                            list(CB.PANO_MODES), "Stitch and save...")
 
         panel.addWidget(hint("Shoot the frames on a tripod without moving the camera; refocus for each band "
                              "if needed (UV and IR focus differently) - small shifts and turns are lined up "
@@ -119,6 +142,101 @@ class CombineTab(QtWidgets.QWidget):
 
     def busy_tasks(self):
         return [("Combining frames (Combine tab)", True)] if self.busy else []
+
+    # ---- HDR / panorama (a list of photos -> one photo)
+    def _multi_section(self, panel, st, key, title, about, modes, run_text):
+        s = Section(title, key=f"combine:{key}", open_=False)
+        s.row(hint(about))
+        lst = QtWidgets.QListWidget()
+        lst.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        lst.setMinimumHeight(90)
+        for f in st.get(f"{key}_files", []):
+            lst.addItem(f)
+        s.row(lst)
+        box = None
+        if modes:
+            box = QtWidgets.QComboBox()
+            box.addItems(modes)
+            box.setCurrentText(st.get(f"{key}_mode", modes[0]))
+            s.row(QtWidgets.QLabel("Kind"), box)
+        chk = QtWidgets.QCheckBox("Line the photos up automatically" if key == "hdr" else "Crop away empty corners")
+        chk.setChecked(st.get(f"{key}_opt", True))
+        s.row(chk)
+        btn = accent(button(run_text, lambda: self.run_multi(key)))
+        s.row(button("Add photos...", lambda: self._multi_add(key)), button("Remove", lambda: self._multi_remove(key)),
+              button("Clear", lambda: self._multi_clear(key)), None)
+        s.row(btn, None)
+        notes = hint("")
+        s.row(notes)
+        panel.addWidget(s)
+        self.multi[key] = {"list": lst, "mode": box, "opt": chk, "btn": btn, "notes": notes, "title": title}
+
+    def _multi_files(self, key):
+        lst = self.multi[key]["list"]
+        return [lst.item(i).text() for i in range(lst.count())]
+
+    def _multi_add(self, key):
+        files = self._multi_files(key)
+        start = files[-1] if files else (core.load_settings().get("output") or "")
+        exts = " ".join(f"*{e}" for e in sorted(core.PHOTO_EXTS))
+        got, _ = QtWidgets.QFileDialog.getOpenFileNames(self, self.multi[key]["title"], start, f"Photos ({exts})")
+        for f in got:
+            if f not in files:
+                self.multi[key]["list"].addItem(f)
+        self._remember()
+
+    def _multi_remove(self, key):
+        lst = self.multi[key]["list"]
+        for it in lst.selectedItems():
+            lst.takeItem(lst.row(it))
+        self._remember()
+
+    def _multi_clear(self, key):
+        self.multi[key]["list"].clear()
+        self._remember()
+
+    def run_multi(self, key):
+        if self.busy:
+            return
+        m = self.multi[key]
+        files = [f for f in self._multi_files(key) if Path(f).is_file()]
+        if len(files) < 2:
+            QtWidgets.QMessageBox.information(self, m["title"], "Add at least two photos.")
+            return
+        first = Path(files[0])
+        o = core.load_settings().get("output")
+        d = Path(o) / "Combine" if o else first.parent
+        out, _ = QtWidgets.QFileDialog.getSaveFileName(self, f"Save the {'HDR' if key == 'hdr' else 'panorama'}",
+                                                       str(d / f"{first.stem}_{key}{len(files)}.tif"),
+                                                       "TIFF (16-bit) (*.tif);;PNG (16-bit) (*.png);;JPEG (*.jpg)")
+        if not out:
+            return
+        if any(Path(out).resolve() == Path(p).resolve() for p in files):
+            QtWidgets.QMessageBox.critical(self, m["title"], "Choose a new name - originals are never overwritten.")
+            return
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        self._remember()
+        self.busy = True
+        m["btn"].setEnabled(False)
+        mp = core.load_settings().get("map")
+        mp = mp if mp and Path(mp).is_file() else None
+        opt = m["opt"].isChecked()
+        mode = CB.PANO_MODES.get(m["mode"].currentText(), "pano") if m["mode"] is not None else None
+        self.status.emit(("Merging" if key == "hdr" else "Stitching") + f" {len(files)} photos...")
+
+        def work():
+            t0 = time.time()
+            try:
+                if key == "hdr":
+                    img, notes = CB.hdr_run(files, mp, opt)
+                else:
+                    img, notes = CB.pano_run(files, mp, mode, opt)
+                C.save_result(out, img, files[0])
+                self.bridge.message.emit("multi_done", (key, img, notes, out, time.time() - t0))
+            except Exception as e:
+                core.alog(f"Combine {key} failed: {e}", "error", exc=True)
+                self.bridge.message.emit("multi_error", (key, e))
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- stacking
     def _stack_files(self):
@@ -142,6 +260,27 @@ class CombineTab(QtWidgets.QWidget):
     def _stack_clear(self):
         self.stack_list.clear()
         self._remember()
+
+    def _cal_pick(self, kind):
+        start = (self.cal[kind] or self._stack_files() or [core.load_settings().get("output") or ""])[0]
+        exts = " ".join(f"*{e}" for e in sorted(core.PHOTO_EXTS))
+        got, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Dark frames" if kind == "darks" else "Flat frames",
+                                                        start, f"Photos ({exts})")
+        if got:
+            self.cal[kind] = list(got)
+            self._cal_show()
+            self._remember()
+
+    def _cal_clear(self):
+        self.cal = {"darks": [], "flats": []}
+        self._cal_show()
+        self._remember()
+
+    def _cal_show(self):
+        d, f = len(self.cal["darks"]), len(self.cal["flats"])
+        self.cal_lbl.setText(("Calibration: " + ", ".join(x for x in (f"{d} dark frame{'s' if d != 1 else ''}" if d else "",
+                                                                       f"{f} flat{'s' if f != 1 else ''}" if f else "") if x))
+                             if d or f else "No calibration frames (optional).")
 
     def _stack_cancel(self):
         self._stop_stack = True
@@ -174,6 +313,8 @@ class CombineTab(QtWidgets.QWidget):
         mp = mp if mp and Path(mp).is_file() else None
         method = METHODS.get(self.stack_method.currentText(), "sigma")
         align = self.stack_align.isChecked()
+        darks = [f for f in self.cal["darks"] if Path(f).is_file()]
+        flats = [f for f in self.cal["flats"] if Path(f).is_file()]
         self.status.emit(f"Stacking {len(files)} frames...")
 
         def prog(f):
@@ -182,7 +323,8 @@ class CombineTab(QtWidgets.QWidget):
         def work():
             t0 = time.time()
             try:
-                img, notes = CB.stack_run(files, mp, method, align, progress=prog, stop=lambda: self._stop_stack)
+                img, notes = CB.stack_run(files, mp, method, align, progress=prog, stop=lambda: self._stop_stack,
+                                          darks=darks, flats=flats)
                 C.save_result(out, img, files[0])
                 self.bridge.message.emit("stacked", (img, notes, out, time.time() - t0))
             except Exception as e:
@@ -204,7 +346,13 @@ class CombineTab(QtWidgets.QWidget):
                   align=self.align_chk.isChecked(), balance=self.bal_chk.isChecked())
         if hasattr(self, "stack_list"):
             st.update(stack=self._stack_files(), stack_method=self.stack_method.currentText(),
-                      stack_align=self.stack_align.isChecked())
+                      stack_align=self.stack_align.isChecked(), stack_darks=self.cal["darks"],
+                      stack_flats=self.cal["flats"])
+        for key, m in getattr(self, "multi", {}).items():
+            st[f"{key}_files"] = self._multi_files(key)
+            st[f"{key}_opt"] = m["opt"].isChecked()
+            if m["mode"] is not None:
+                st[f"{key}_mode"] = m["mode"].currentText()
         core.save_state({"combine": st})
 
     def _mode_changed(self, mode):
@@ -259,6 +407,21 @@ class CombineTab(QtWidgets.QWidget):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_message(self, kind, payload):
+        if kind in ("multi_done", "multi_error"):
+            self.busy = False
+            key = payload[0]
+            m = self.multi[key]
+            m["btn"].setEnabled(True)
+            if kind == "multi_error":
+                m["notes"].setText(str(payload[1]))
+                self.status.emit(f"{m['title']}: {payload[1]}")
+                return
+            _, img, notes, out, secs = payload
+            self._show(img)
+            m["notes"].setText("<br>".join(notes))
+            core.alog(f"Combine {key}: saved {out} ({secs:.1f}s): " + "; ".join(notes))
+            self.status.emit(f"Saved {Path(out).name} ({secs:.0f} s).")
+            return
         if kind == "stack_progress":
             self.status.emit(f"Stacking... {payload * 100:.0f}%")
             return

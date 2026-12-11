@@ -12,6 +12,7 @@ import hashlib
 import os
 import queue
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -29,7 +30,7 @@ from .widgets import COLORS, Bridge, ScaledImage, ThumbCache, scrolled, Section,
 Qt = QtCore.Qt
 TW, TH = RU.TW, RU.TH
 SHOW = ("All photos", "Not tagged", "Not cleaned yet", "Cleaned", "Flagged as blurry", "Developed or edited",
-        "Rated 1+ stars", "Rated 3+ stars", "Rejected", "Colour label set")
+        "Rated 1+ stars", "Rated 3+ stars", "Rejected", "Colour label set", "Similar photos (last search)")
 
 
 class LibraryTab(QtWidgets.QWidget):
@@ -54,6 +55,10 @@ class LibraryTab(QtWidgets.QWidget):
         except OSError:
             self.thumb_dir = None
         self.import_stop = threading.Event()
+        self.sim = {}                   # path -> (group number, sharpest?) from the last similar-photo search
+        self.sim_groups = []
+        self._sigs = {}                 # path|size|mtime -> signature, for this session
+        self.sim_busy = False
         self._exif = {}                 # path -> EXIF fields read for the details panel
         self.importing = 0              # photos being copied from a card
         self.batch_left = 0             # photos still to develop in a batch
@@ -193,6 +198,25 @@ class LibraryTab(QtWidgets.QWidget):
         self.batch_lbl = hint("")
         s.row(self.batch_lbl)
         rl.addWidget(s)
+
+        s = Section("Similar photos", key="library:similar", open_=False)
+        self.sim_box = QtWidgets.QComboBox()
+        self.sim_box.addItems(list(LB.SIMILARITY))
+        self.sim_box.setCurrentText(core.load_state().get("library_similar", "Similar (bursts, retakes)"))
+        self.sim_box.activated.connect(lambda _=0: core.save_state({"library_similar": self.sim_box.currentText()}))
+        self.sim_btn = button("Find", self.find_similar,
+                              "Group photos in this folder (and subfolders, if ticked) that look alike - bursts, "
+                              "retakes and copies - and mark the sharpest of each group")
+        s.row(self.sim_box, self.sim_btn, None)
+        self.sim_keep_btn = button("Reject all but the sharpest", self.reject_similar,
+                                   "Rate every photo in each group 'rejected' except the sharpest (or, if you've "
+                                   "selected one in a group, the one you chose). Nothing is deleted; R/0 undoes it.")
+        self.sim_keep_btn.setEnabled(False)
+        s.row(self.sim_keep_btn, None)
+        self.sim_lbl = hint("Finds bursts and near-duplicates and picks the sharpest of each set. Nothing is "
+                            "deleted or moved.")
+        s.row(self.sim_lbl)
+        rl.addWidget(s)
         rl.addStretch(1)
         split.addWidget(scrolled(right))   # the panel scrolls when the window is short
         split.setStretchFactor(1, 1)
@@ -249,6 +273,13 @@ class LibraryTab(QtWidgets.QWidget):
         core.save_state({"library_root": str(root)})
 
     def open_folder(self, folder):
+        if self.folder is not None and Path(folder) != self.folder and self.sim:
+            self.sim, self.sim_groups = {}, []
+            self.sim_keep_btn.setEnabled(False)
+            self.sim_lbl.setText("Finds bursts and near-duplicates and picks the sharpest of each set. Nothing "
+                                 "is deleted or moved.")
+            if self.show_box.currentText().startswith("Similar photos"):
+                self.show_box.setCurrentIndex(0)
         self.folder = Path(folder)
         core.save_state({"library_folder": str(folder)})
         ix = self.fs.index(str(folder))
@@ -351,11 +382,14 @@ class LibraryTab(QtWidgets.QWidget):
             "Rated 3+ stars": e["rating"] >= 3,
             "Rejected": e["rating"] < 0,
             "Colour label set": bool(e["labels"]),
+            "Similar photos (last search)": str(e["path"]) in self.sim,
         }.get(show, True)
 
     def refresh(self):
         sel = {str(e["path"]) for e in self._selected()}
         self.view = [e for e in getattr(self, "entries", []) if self._belongs(e)]
+        if self.show_box.currentText().startswith("Similar photos"):
+            self.view.sort(key=lambda e: (self.sim[str(e["path"])][0], not self.sim[str(e["path"])][1]))
         g = self.grid
         g.blockSignals(True)
         g.clear()
@@ -397,6 +431,9 @@ class LibraryTab(QtWidgets.QWidget):
             st.append(RU.STATUS_TEXT.get(e["status"], e["status"]).lower())
         if e["edited"] or e.get("dev"):
             st.append("edited")
+        if str(e["path"]) in self.sim:
+            gi, best = self.sim[str(e["path"])]
+            st.insert(0, f"set {gi + 1}" + (" sharpest" if best else ""))
         it.setText(f"{name}\n{'  '.join(bits) or ' '}  {', '.join(st)}")
         color = COLORS["fg"]
         if e["rating"] < 0:
@@ -599,6 +636,11 @@ class LibraryTab(QtWidgets.QWidget):
             self.status.emit(f"Develop selected: {i} of {n} done")
         elif kind == "batch_done":
             self._batch_done(*payload)
+        elif kind == "sim_progress":
+            i, n = payload
+            self.sim_lbl.setText(f"Looking at photo {i} of {n}...")
+        elif kind == "sim_done":
+            self._similar_done(*payload)
         elif kind == "import_failed":
             self.importing = 0
             self.status.emit(f"Import stopped: {payload}")
@@ -651,6 +693,96 @@ class LibraryTab(QtWidgets.QWidget):
         sel = self._selected()
         if sel:
             self.set_label(lab, lab not in sel[-1]["labels"])
+
+    # ================================================================ similar photos
+    def find_similar(self):
+        entries = [e for e in getattr(self, "entries", []) if Path(e["path"]).suffix.lower() not in H.VIDEO_EXTS]
+        if self.sim_busy or len(entries) < 2:
+            if len(entries) < 2:
+                self.sim_lbl.setText("Open a folder with at least two photos first.")
+            return
+        self.sim_busy = True
+        self.sim_btn.setEnabled(False)
+        strict = self.sim_box.currentText()
+        byname = {str(e["path"]): e for e in entries}
+        sigs = self._sigs
+
+        def key(p):
+            try:
+                st = os.stat(p)
+                return f"{p}|{st.st_size}|{int(st.st_mtime)}"
+            except OSError:
+                return p
+
+        def work():
+            t0 = time.time()
+            try:
+                keyed = {key(p): p for p in byname}
+                groups = LB.similar_groups(list(keyed), lambda k: RU.load_rgb(keyed[k], LB.SIM_SIDE), strict,
+                                           progress=lambda i, n: self.bridge.message.emit("sim_progress", (i, n))
+                                           if i % 10 == 0 or i == n else None, sigs=sigs)
+                for g in groups:
+                    for d in g:
+                        d["path"] = keyed[d["path"]]
+                self.bridge.message.emit("sim_done", (groups, len(byname), time.time() - t0, ""))
+            except Exception as ex:
+                self.bridge.message.emit("sim_done", ([], len(byname), time.time() - t0, str(ex)))
+
+        threading.Thread(target=work, daemon=True, name="library-similar").start()
+
+    def _similar_done(self, groups, n, secs, err):
+        self.sim_busy = False
+        self.sim_btn.setEnabled(True)
+        if err:
+            self.sim_lbl.setText(f"Couldn't finish: {err}")
+            return
+        self.sim_groups = groups
+        self.sim = {str(d["path"]): (gi, d["best"]) for gi, g in enumerate(groups) for d in g}
+        extra = sum(len(g) - 1 for g in groups)
+        self.sim_keep_btn.setEnabled(bool(groups))
+        if groups:
+            self.sim_lbl.setText(f"{len(groups)} set{'s' if len(groups) != 1 else ''} of similar photos among {n} "
+                                 f"({extra} could go), {secs:.0f} s. Shown grouped, sharpest first; pick a "
+                                 f"different keeper by selecting it before 'Reject all but...'.")
+            self.show_box.setCurrentText("Similar photos (last search)")
+        else:
+            self.sim_lbl.setText(f"No similar photos among {n} ({secs:.0f} s).")
+        core.alog(f"Library: similar-photo search found {len(groups)} sets in {n} photos")
+        self.refresh()
+
+    def reject_similar(self):
+        if not self.sim_groups:
+            return
+        chosen = {str(e["path"]) for e in self._selected()}
+        byname = {str(e["path"]): e for e in getattr(self, "entries", [])}
+        losers = []
+        for g in self.sim_groups:
+            names = [str(d["path"]) for d in g]
+            picked = [p for p in names if p in chosen]
+            keep = set(picked) if picked else {names[0]}
+            losers += [byname[p] for p in names if p not in keep and p in byname and byname[p]["rating"] >= 0]
+        if not losers:
+            self.sim_lbl.setText("Nothing to reject - the others are already rejected.")
+            return
+        ans = QtWidgets.QMessageBox.question(
+            self, "Reject similar photos",
+            f"Rate {len(losers)} photo{'s' if len(losers) != 1 else ''} 'rejected', keeping one per set?\n\n"
+            "Nothing is deleted or moved: it's a rating in the .xmp sidecar (Darktable reads it too), and "
+            "the 0 key or the Rejected filter brings them back.")
+        if ans != QtWidgets.QMessageBox.Yes:
+            return
+        failed = 0
+        for e in losers:
+            for f in [e["path"]] + ([e["twin"]] if e["twin"] else []):
+                try:
+                    LB.write_sidecar(f, rating=-1)
+                except OSError:
+                    failed += 1
+            e["rating"] = -1
+        self._update_items(losers)
+        self.sim_lbl.setText(f"Rejected {len(losers)} photos, kept one per set."
+                             + (f" {failed} sidecars couldn't be written." if failed else ""))
+        core.alog(f"Library: rejected {len(losers)} similar photos")
 
     # ================================================================ hand-offs
     def open_develop(self):
@@ -753,8 +885,8 @@ class LibraryTab(QtWidgets.QWidget):
                          "run it from the Clean tab.")
 
     # ================================================================ batch develop
-    def batch_dialog(self):
-        sel = self._selected()
+    def batch_dialog(self, sel=None, mode=None):
+        sel = self._selected() if sel is None else sel
         if not sel:
             QtWidgets.QMessageBox.information(self, "Develop selected", "Select some photos first "
                                               "(Ctrl+A selects every photo shown).")
@@ -765,13 +897,15 @@ class LibraryTab(QtWidgets.QWidget):
         dev = self.main.develop
         dev.flush_settings()
         current = dev._snapshot()
-        d = BatchDialog(self, len(sel), current)
+        d = BatchDialog(self, len(sel), current, BT.RAW_ENGINES.get(current.get("engine")) == "darktable", mode)
         if d.exec() != QtWidgets.QDialog.Accepted:
             return
         o = d.options()
-        core.save_state({"batch_develop": {k: o[k] for k in ("mode", "fmt", "copy_wb", "tag_wb", "skip")}})
+        core.save_state({"batch_develop": {k: o[k] for k in ("mode", "fmt", "copy_wb", "tag_wb", "skip", "quality",
+                                                             "size", "workers")}})
         ext = BT.SAVE_FORMATS[o["fmt"]]
-        todo, left = BT.plan(sel, current, o["mode"], o["copy_wb"], o["tag_wb"], o["out_dir"], ext, o["skip"])
+        todo, left = BT.plan(sel, current, o["mode"], o["copy_wb"], o["tag_wb"], o["out_dir"], ext, o["skip"],
+                             BT.SIZES.get(o["size"], 0))
         msg = [f"{len(todo)} photo{'s' if len(todo) != 1 else ''} will be developed into {o['out_dir']}."]
         if left["exists"]:
             msg.append(f"{left['exists']} already saved with that look - skipped.")
@@ -783,7 +917,8 @@ class LibraryTab(QtWidgets.QWidget):
         looks = sorted({BT.look_slug(s) for _, s, _ in todo})
         msg.append("Looks: " + ", ".join(looks[:6]) + (" ..." if len(looks) > 6 else ""))
         if any(BT.RAW_ENGINES.get(s.get("engine")) == "darktable" for _, s, _ in todo):
-            msg.append("Some RAW files use Darktable: about 8 s each.")
+            msg.append("Some RAW files use Darktable: about 8 s each"
+                       + (f", {o['workers']} at a time." if o["workers"] > 1 else "."))
         msg.append("Original photos are never changed.")
         if QtWidgets.QMessageBox.question(self, "Develop selected", "\n\n".join(msg)) != QtWidgets.QMessageBox.Yes:
             return
@@ -801,7 +936,8 @@ class LibraryTab(QtWidgets.QWidget):
         def work():
             done, failed = BT.develop_many(
                 todo, mp, dt, self.batch_stop,
-                lambda i, n_, src, err: self.bridge.message.emit("batch_progress", (i, n_, str(src), err, n_ - i)))
+                lambda i, n_, src, err: self.bridge.message.emit("batch_progress", (i, n_, str(src), err, n_ - i)),
+                workers=o["workers"], quality=o["quality"], long_edge=BT.SIZES.get(o["size"], 0))
             self.bridge.message.emit("batch_done", (done, failed, n))
         threading.Thread(target=work, daemon=True, name="batch-develop").start()
 
@@ -954,7 +1090,7 @@ class LibraryTab(QtWidgets.QWidget):
 class BatchDialog(QtWidgets.QDialog):
     """Options for Develop selected."""
 
-    def __init__(self, parent, n, current):
+    def __init__(self, parent, n, current, dt_used=False, mode=None):
         super().__init__(parent)
         self.setWindowTitle("Develop selected")
         st = core.load_state().get("batch_develop") or {}
@@ -973,7 +1109,7 @@ class BatchDialog(QtWidgets.QDialog):
             r = QtWidgets.QRadioButton(text)
             bl.addWidget(r)
             self.mode[key] = r
-        self.mode.get(st.get("mode"), self.mode[BT.OWN_ELSE_CURRENT]).setChecked(True)
+        self.mode.get(mode or st.get("mode"), self.mode[BT.OWN_ELSE_CURRENT]).setChecked(True)
         self.tag_wb = QtWidgets.QCheckBox("RAW files: use the white balance of each photo's filter tag")
         self.tag_wb.setChecked(st.get("tag_wb", True))
         self.copy_wb = QtWidgets.QCheckBox("Also copy the current photo's white balance pick and exposure")
@@ -987,6 +1123,24 @@ class BatchDialog(QtWidgets.QDialog):
         self.fmt.addItems(list(BT.SAVE_FORMATS))
         self.fmt.setCurrentText(st.get("fmt", "TIFF (16-bit)"))
         form.addRow("Save as", self.fmt)
+        self.quality = QtWidgets.QSpinBox()
+        self.quality.setRange(50, 100)
+        self.quality.setValue(int(st.get("quality", 95)))
+        self.quality.setSuffix(" %")
+        self.quality.setToolTip("JPEG quality: 95 looks the same as the original; 85 is about half the file size")
+        form.addRow("JPEG quality", self.quality)
+        self.fmt.currentTextChanged.connect(lambda t: self.quality.setEnabled(t == "JPEG"))
+        self.quality.setEnabled(self.fmt.currentText() == "JPEG")
+        self.size = QtWidgets.QComboBox()
+        self.size.addItems(list(BT.SIZES))
+        self.size.setCurrentText(st.get("size", "Full size"))
+        form.addRow("Size", self.size)
+        self.workers = QtWidgets.QSpinBox()
+        self.workers.setRange(1, 4)
+        self.workers.setValue(int(st.get("workers", 2 if dt_used else 1)))
+        self.workers.setToolTip("Photos developed at the same time. 2 helps most with Darktable RAWs (it is a "
+                                "separate program); each extra one needs about 1.5 GB of memory for 12 MP photos.")
+        form.addRow("Photos at a time", self.workers)
         out = core.load_settings().get("output")
         self.out = QtWidgets.QLineEdit(str(Path(out) / "Color") if out else "")
         browse = button("Browse...", self._browse)
@@ -1015,4 +1169,5 @@ class BatchDialog(QtWidgets.QDialog):
     def options(self):
         return {"mode": next(k for k, r in self.mode.items() if r.isChecked()), "fmt": self.fmt.currentText(),
                 "out_dir": self.out.text().strip(), "copy_wb": self.copy_wb.isChecked(),
-                "tag_wb": self.tag_wb.isChecked(), "skip": self.skip.isChecked()}
+                "tag_wb": self.tag_wb.isChecked(), "skip": self.skip.isChecked(), "quality": self.quality.value(),
+                "size": self.size.currentText(), "workers": self.workers.value()}

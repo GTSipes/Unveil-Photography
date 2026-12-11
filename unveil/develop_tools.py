@@ -359,9 +359,10 @@ class MaskTool:
         self.new = None                     # the shape being drawn (view coords)
         self.cursor = None
 
-    # --- view shapes: canvas pixels
+    # --- view shapes: canvas pixels (brush strokes have their own tool)
     def _views(self):
-        return [(i, self.owner.shape_to_view(s)) for i, s in enumerate(self.owner.mask_shapes())]
+        return [(i, self.owner.shape_to_view(s)) for i, s in enumerate(self.owner.mask_shapes())
+                if s.get("type") in ("gradient", "ellipse")]
 
     def _handles(self, v):
         if v["type"] == "gradient":
@@ -499,3 +500,89 @@ class MaskTool:
                     p.setBrush(QtGui.QColor(sel_color if name in ("c", "mid") else "#ffffff"))
                     r = self.R - (2 if name == "fe" else 0)
                     p.drawEllipse(QtCore.QPointF(X, Y), r, r)
+
+
+class BrushTool:
+    """Paint the selected local adjustment's mask. Left-drag paints, right-drag (or
+    Erase / X) erases; [ and ] change the brush size; Ctrl+Z takes back the last
+    stroke; Shift+drag pans. Strokes are stored in photo pixels like spots."""
+
+    def __init__(self, owner):
+        self.owner = owner      # DevelopTab: brush_radius_view(), brush_softness(), brush_erase(), brush_stroke_done()...
+        self.pts = None         # the stroke being painted (image pixels)
+        self.erasing = False
+        self.cursor = None
+
+    def press(self, ix, iy, e):
+        if e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
+            return False
+        if e.button() not in (Qt.LeftButton, Qt.RightButton):
+            return False
+        self.erasing = (e.button() == Qt.RightButton) != bool(self.owner.brush_erase())
+        self.pts = [(ix, iy)]
+        return True
+
+    def move(self, ix, iy, e):
+        if self.pts is None:
+            return
+        r = max(self.owner.brush_radius_view(), 1e-3)
+        lx, ly = self.pts[-1]
+        if math.hypot(ix - lx, iy - ly) >= r * 0.2:
+            self.pts.append((ix, iy))
+        self.cursor = (ix, iy)
+
+    def release(self, ix, iy, e):
+        if self.pts is None:
+            return
+        pts, self.pts = self.pts, None
+        if ix is not None and (not pts or (ix, iy) != pts[-1]):
+            pts.append((ix, iy))
+        self.owner.brush_stroke_done(pts, self.erasing)
+
+    def hover(self, ix, iy):
+        self.cursor = None if ix is None else (ix, iy)
+
+    def key(self, e):
+        k = e.key()
+        if k == Qt.Key_BracketLeft:
+            self.owner.brush_size_change(1 / 1.2)
+            return True
+        if k == Qt.Key_BracketRight:
+            self.owner.brush_size_change(1.2)
+            return True
+        if k == Qt.Key_X:
+            self.owner.brush_toggle_erase()
+            return True
+        if k == Qt.Key_Z and e.modifiers() & Qt.ControlModifier:
+            self.owner.brush_undo()
+            return True
+        return False
+
+    def paint(self, p, canvas):
+        z = canvas.zoom
+        r = self.owner.brush_radius_view()
+        soft = self.owner.brush_softness()
+        if self.pts:
+            col = QtGui.QColor("#4da3ff" if self.erasing else "#ff4040")
+            col.setAlpha(110)
+            pen = QtGui.QPen(col, max(1.0, 2 * r * z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            path = QtGui.QPainterPath()
+            X, Y = canvas.to_screen(*self.pts[0])
+            path.moveTo(X, Y)
+            for x, y in self.pts[1:]:
+                X, Y = canvas.to_screen(x, y)
+                path.lineTo(X, Y)
+            if len(self.pts) == 1:
+                path.lineTo(X + 0.1, Y)
+            p.drawPath(path)
+        if self.cursor is not None:
+            X, Y = canvas.to_screen(*self.cursor)
+            erase = bool(self.owner.brush_erase())
+            for k_, style in ((1.0, Qt.SolidLine), (max(0.05, 1 - 0.6 * soft), Qt.DashLine)):
+                p.setBrush(Qt.NoBrush)
+                p.setPen(_pen("#000000", 3, style))
+                p.drawEllipse(QtCore.QPointF(X, Y), r * z * k_, r * z * k_)
+                p.setPen(_pen("#4da3ff" if erase else "#ffffff", 1.4, style))
+                p.drawEllipse(QtCore.QPointF(X, Y), r * z * k_, r * z * k_)

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import queue
 import shutil
 import struct
 import subprocess
@@ -123,6 +124,26 @@ class Darktable:
         for d in (self.conf, self.cache):
             d.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
+        self.slots = queue.Queue()                  # config folders free to render with
+        self.slots.put(self.conf)
+        self.parallel = 1
+
+    def set_parallel(self, n):
+        """Let n darktable-cli runs go at once. Each needs its own config folder (Darktable
+        locks the one it uses); the extra ones are made on first use next to the first."""
+        n = max(1, min(4, int(n)))
+        while self.parallel < n:
+            self.parallel += 1
+            d = self.dir / f"config_{self.parallel}"
+            d.mkdir(parents=True, exist_ok=True)
+            rc = self.conf / "darktablerc"
+            if rc.is_file() and not (d / "darktablerc").exists():
+                try:
+                    shutil.copy2(rc, d / "darktablerc")
+                except OSError:
+                    pass
+            self.slots.put(d)
+        return self.parallel
 
     # ---------------------------------------------------------- cleaned DNG
     def cleaned_dng(self, src, hotpixel_map=None, raw_wb="as-shot", log=None):
@@ -189,14 +210,17 @@ class Darktable:
                "--apply-custom-presets", "false", "--hq", "true", "--upscale", "false"]
         if max_size:
             cmd += ["--width", str(int(max_size)), "--height", str(int(max_size))]
-        cmd += ["--core", "--configdir", self.conf.as_posix(),
+        conf = self.slots.get()                     # waits for a free config folder
+        cmd += ["--core", "--configdir", conf.as_posix(),
                 "--conf", "plugins/imageio/format/tiff/bpp=16",
                 "--conf", "plugins/imageio/format/tiff/compress=0",
                 "--conf", "plugins/darkroom/workflow=none",
                 "--conf", "plugins/darkroom/chromatic-adaptation=legacy"]
         t0 = time.time()
-        with self.lock:                             # one darktable at a time (it locks its config)
+        try:                                        # one darktable per config folder (it locks it)
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW)
+        finally:
+            self.slots.put(conf)
         log = (p.stdout + p.stderr)[-2000:]
         if p.returncode != 0 or not out_tif.is_file():
             raise RuntimeError(f"darktable-cli failed (code {p.returncode}): {log.strip()[-400:]}")

@@ -195,9 +195,57 @@ def describe(M):
         (f", zoom {scale:.3f}" if abs(scale - 1) > 0.002 else "")
 
 
+# ------------------------------------------------------------------ calibration
+def master_frame(paths, load, tmp, band=128, stop=None):
+    """Median of calibration frames (linear light), worked out in bands so many frames
+    fit in memory. Returns float32 RGB or None."""
+    files = []
+    shape = None
+    for i, p in enumerate(paths):
+        if stop is not None and stop():
+            raise RuntimeError("stopped")
+        img = C.to_linear(np.clip(load(p), 0, 1)).astype(np.float32)
+        if shape is None:
+            shape = img.shape
+        elif img.shape != shape:
+            continue
+        f = os.path.join(tmp, f"cal{i:04d}.npy")
+        np.save(f, img.astype(np.float16))
+        files.append(f)
+    if not files:
+        return None
+    frames = [np.load(f, mmap_mode="r") for f in files]
+    out = np.empty(shape, np.float32)
+    for y0 in range(0, shape[0], band):
+        y1 = min(shape[0], y0 + band)
+        out[y0:y1] = np.median(np.stack([fr[y0:y1].astype(np.float32) for fr in frames]), 0)
+    del frames
+    for f in files:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    return out
+
+
+def flat_field(master_flat):
+    """Master flat -> a smooth gain map, 1.0 in the middle (vignetting and dust shadows
+    < 1). Flats are short exposures, so their own dark is just the black level the raw
+    developer already removes. Noise smoothed away; nearly black corners limited."""
+    f = cv2.GaussianBlur(master_flat, (0, 0), 2.0)
+    h, w = f.shape[:2]
+    mid = f[h // 3: 2 * h // 3, w // 3: 2 * w // 3].reshape(-1, 3)
+    ref = np.maximum(np.median(mid, 0), 1e-6)
+    return np.clip(f / ref, 0.05, 2.0).astype(np.float32)
+
+
 # ------------------------------------------------------------------ stacking
-def stack(paths, load, method="sigma", kappa=3.0, align=True, progress=None, stop=None, log=None, band=96):
+def stack(paths, load, method="sigma", kappa=3.0, align=True, progress=None, stop=None, log=None, band=96,
+          darks=(), flats=()):
     """Stack photos of the sky. load(path) -> float RGB (display gamma, 0-1).
+    darks: frames shot with the lens cap on at the same exposure, ISO and temperature
+    (removes warm pixels and amp glow); flats: frames of an evenly lit white surface
+    with the same lens, focus and aperture (removes vignetting and dust shadows).
     Returns (float RGB display gamma, notes). Frames that can't be lined up are left out."""
     paths = list(paths)
     if len(paths) < 2:
@@ -206,6 +254,15 @@ def stack(paths, load, method="sigma", kappa=3.0, align=True, progress=None, sto
     tmp = tempfile.mkdtemp(prefix="unveil_stack_")
     files = []
     try:
+        dark = master_frame(list(darks), load, tmp, stop=stop) if darks else None
+        flat = master_frame(list(flats), load, tmp, stop=stop) if flats else None
+        gain = flat_field(flat) if flat is not None else None
+        cal_notes, cal_skip = [], set()
+        if dark is not None:
+            cal_notes.append(f"{len(darks)} dark frame{'s' if len(darks) != 1 else ''} subtracted")
+        if gain is not None:
+            cal_notes.append(f"{len(flats)} flat{'s' if len(flats) != 1 else ''}: vignetting down to "
+                             f"{float(np.percentile(gain.mean(2), 1)) * 100:.0f}% corrected")
         ref = None
         ref_stars = None
         ref_bg = None
@@ -215,6 +272,16 @@ def stack(paths, load, method="sigma", kappa=3.0, align=True, progress=None, sto
                 raise RuntimeError("stopped")
             img = C.to_linear(np.clip(load(p), 0, 1)).astype(np.float32)
             name = os.path.basename(str(p))
+            if dark is not None:
+                if dark.shape == img.shape:
+                    img = img - dark
+                else:
+                    cal_skip.add("dark frames are a different size from the photos - not used")
+            if gain is not None:
+                if gain.shape == img.shape:
+                    img = img / gain
+                else:
+                    cal_skip.add("flats are a different size from the photos - not used")
             if ref is None:
                 ref = True
                 h, w = img.shape[:2]
@@ -277,9 +344,11 @@ def stack(paths, load, method="sigma", kappa=3.0, align=True, progress=None, sto
                 progress(0.7 + 0.3 * y1 / h)
         del frames
         n = len(files)
+        cal_notes = [c for c in cal_notes if not any(c.split()[1].startswith(k.split()[0][:4]) for k in cal_skip)]
         notes.insert(0, f"Stacked {n} of {len(paths)} frames ({method_name(method)})" +
                      (f"; {rejected / (h * w * 3 * n) * 100:.2f}% of values rejected as outliers"
-                      if method == "sigma" else ""))
+                      if method == "sigma" else "") + ("; " + ", ".join(cal_notes) if cal_notes else ""))
+        notes += sorted(cal_skip)
         return C.to_gamma(np.clip(out, 0, 1)).astype(np.float32), notes
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -387,7 +456,7 @@ def bg_stats(img, degree=2, grid=24, gradient=True, neutral=True, star_color=Tru
             y0, y1 = by * h // ny, (by + 1) * h // ny
             x0, x1 = bx * w // nx, (bx + 1) * w // nx
             free = ~obj[y0:y1, x0:x1]
-            if free.mean() < 0.3:
+            if free.size == 0 or free.mean() < 0.3:
                 continue
             v = x[y0:y1, x0:x1][free]
             pts.append((((x0 + x1) / 2) / w * 2 - 1, ((y0 + y1) / 2) / h * 2 - 1))

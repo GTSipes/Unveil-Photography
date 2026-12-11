@@ -940,7 +940,6 @@ def save_ora(path, layers, merged=None):
     """OpenRaster (.ora): a layered file GIMP and Krita open with the layers
     named and stacked. layers: [(name, float RGB or RGBA image 0..1, visible)],
     top first. 16-bit PNG layers."""
-    import io
     import zipfile
     from xml.sax.saxutils import quoteattr
     h, w = layers[0][1].shape[:2]

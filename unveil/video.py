@@ -144,14 +144,21 @@ def _encoder_args(ff, w, h, fps):
     return args + ["-movflags", "+faststart"]
 
 
-def export(src, out, steps, ctx, progress=None, stop=None, workers=None):
+def export(src, out, steps, ctx, progress=None, stop=None, workers=None, trim=None):
     """Give every frame of `src` the look and write `out`. Returns a note for the
-    user ("" when all went well). progress(done, total). stop: threading.Event."""
+    user ("" when all went well). progress(done, total). stop: threading.Event.
+    trim: (first frame, last frame) to keep only part of the video (sound follows)."""
     src, out = Path(src), Path(out)
     if out.resolve() == src.resolve():
         raise ValueError("would overwrite the video itself")
     meta = info(src)
     n, fps, w, h = meta["frames"], meta["fps"], meta["width"], meta["height"]
+    f0, f1 = 0, n - 1
+    if trim:
+        f0 = max(0, min(int(trim[0]), n - 1))
+        f1 = max(f0, min(int(trim[1]) if trim[1] is not None else n - 1, n - 1))
+    trimmed = (f0, f1) != (0, n - 1)
+    n = f1 - f0 + 1
     ff = ffmpeg()
     out.parent.mkdir(parents=True, exist_ok=True)
     part = out.with_name(out.stem + ".part" + out.suffix)
@@ -178,7 +185,16 @@ def export(src, out, steps, ctx, progress=None, stop=None, workers=None):
 
     workers = workers or max(1, min(8, (os.cpu_count() or 2) - 1))
     cap = cv2.VideoCapture(str(src))
-    done, stopped = 0, False
+    if f0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+        got = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+        if got != f0:                                   # seeking isn't exact in every format: read up to it
+            cap.release()
+            cap = cv2.VideoCapture(str(src))
+            for _ in range(f0):
+                if not cap.grab():
+                    break
+    done, stopped, read = 0, False, 0
     try:
         with ThreadPoolExecutor(workers, thread_name_prefix="video") as pool:
             pending = deque()
@@ -186,7 +202,8 @@ def export(src, out, steps, ctx, progress=None, stop=None, workers=None):
                 if stop is not None and stop.is_set():
                     stopped = True
                     break
-                ok, fr = cap.read()
+                ok, fr = cap.read() if read < n else (False, None)
+                read += ok
                 if ok:
                     if fr.shape[:2] != (h, w):
                         fr = cv2.resize(fr, (w, h))
@@ -220,7 +237,8 @@ def export(src, out, steps, ctx, progress=None, stop=None, workers=None):
             if proc.returncode != 0 or not tmp.exists():
                 raise RuntimeError(f"ffmpeg couldn't encode the video: {err[-300:] or proc.returncode}")
             # the source's sound: copied as it is, or converted to AAC when MP4 can't hold it (D90: PCM)
-            mux = [ff, "-y", "-loglevel", "error", "-i", str(tmp), "-i", str(src),
+            cut = ["-ss", f"{f0 / fps:.3f}", "-t", f"{n / fps:.3f}"] if trimmed else []
+            mux = [ff, "-y", "-loglevel", "error", "-i", str(tmp), *cut, "-i", str(src),
                    "-map", "0:v:0", "-map", "1:a?", "-c:v", "copy", "-shortest"]
             # MP4: AAC, the sound every player handles (the D90 records PCM, which many players
             # won't play from an MP4); other containers: copied as it is when possible
@@ -247,13 +265,13 @@ def export(src, out, steps, ctx, progress=None, stop=None, workers=None):
 
 
 def export_with_settings(src, settings, out, progress=None, stop=None):
-    """Batch Develop: export a video with saved Develop settings."""
+    """Batch Develop: export a video with saved Develop settings (and its saved trim)."""
     params = C.merge_params(settings.get("params") or {})
     steps = C.build_steps(params, settings.get("steps") or [])
     meta = info(src)
     vc = video_context(src, params, meta)
     ctx = C.measure(steps, analysis_strip(src), meta["width"], vc)
-    return export(src, out, steps, ctx, progress, stop)
+    return export(src, out, steps, ctx, progress, stop, trim=settings.get("trim"))
 
 
 def video_context(src, params, meta=None):

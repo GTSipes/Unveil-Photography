@@ -1,4 +1,4 @@
-Unveil 1.4.1 - clean, review, develop and colour infrared photos and videos
+Unveil 1.5 - clean, review, develop and colour infrared photos and videos
 =========================================================================
 Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
 TIFF and video files).
@@ -17,6 +17,20 @@ Setting up on a computer (Windows 10/11)
 
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
+
+New in 1.5
+  - Brush masks: Develop > Local adjustments > "+ Brush" - paint where an
+    adjustment applies ([ ] size, right-click or X to erase, Ctrl+Z undo).
+  - Combine: HDR merge of bracketed exposures, and Panorama (camera turned, or
+    flat scans / mosaics). Night-sky stacking takes dark and flat frames.
+  - Library > Similar photos: finds bursts and near-duplicates, marks the
+    sharpest, and can rate the rest "rejected" (nothing is deleted).
+  - Develop selected: JPEG quality, smaller sizes (e.g. 2048 px for the web),
+    several photos at a time (Darktable runs in parallel). Develop > "Apply to
+    more photos...". Videos: "Start here" / "End here" to save part of a clip.
+  - NDVI saves get their colour scale as <name>_legend.png.
+  - Smoother slider dragging on heavy looks; film grain and Aerochrome faster;
+    black or tiny photos no longer trip up the Aerochrome looks.
 
 New in 1.4
   - Night sky: Combine > Stack night-sky frames (lined up by their stars,

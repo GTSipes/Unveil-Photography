@@ -167,7 +167,8 @@ def _place(p, ref, bw, bh):
 def shape_mask(shapes, X, Y, ref, bw, bh):
     """Union of drawn shapes, evaluated at photo coordinates (X, Y) (base pixels).
     ellipse: x, y (centre, from the photo centre), rx, ry, angle (deg), feather (0..1)
-    gradient: x1, y1 (full effect) -> x2, y2 (none)."""
+    gradient: x1, y1 (full effect) -> x2, y2 (none)
+    brush: strokes [{"pts": [[x, y], ...], "r", "feather", "strength", "erase"}]."""
     m = None
     for s in shapes or []:
         if s.get("type") == "ellipse":
@@ -193,12 +194,92 @@ def shape_mask(shapes, X, Y, ref, bw, bh):
             L2 = max(vx * vx + vy * vy, 1e-6)
             t = np.clip(((X - p1[0]) * vx + (Y - p1[1]) * vy) / L2, 0, 1)
             v_ = (1 - t * t * (3 - 2 * t)).astype(np.float32)
+        elif s.get("type") == "brush":
+            v_ = brush_sample(s.get("strokes") or [], X, Y, ref, bw, bh)
+            if v_ is None:
+                continue
         else:
             continue
         if s.get("invert"):
             v_ = 1 - v_
         m = v_ if m is None else np.maximum(m, v_)
     return m
+
+
+# ---------------------------------------------------------------- brush masks
+# Strokes are stored like spots: points in pixels from the photo centre, on a photo
+# of size ref, with a radius in the same pixels, a soft edge (feather 0..1 of the
+# radius), a strength (0..1) and add / erase. The strokes are drawn once into a
+# layer covering the whole photo (at most ~4 MP) and every region samples that same
+# layer at its pixels' photo positions, so preview, crops and the full-size save agree.
+_BRUSH_CACHE = {}
+BRUSH_LAYER_PIXELS = 4_000_000
+
+
+def brush_layer(strokes, ref, bw, bh):
+    """(layer, step): the painted mask over the photo, one layer pixel per `step` photo pixels."""
+    import json
+    key = json.dumps([strokes, list(ref), bw, bh], sort_keys=True, default=float)
+    hit = _BRUSH_CACHE.get(key)
+    if hit is not None:
+        return hit
+    step = max(1.0, math.sqrt(bw * bh / BRUSH_LAYER_PIXELS))
+    W, H = int(math.ceil(bw / step)), int(math.ceil(bh / step))
+    layer = np.zeros((H, W), np.float32)
+    for st in strokes:
+        pts = []
+        k = None
+        for x, y in st.get("pts") or []:
+            q = _place((x, y), ref, bw, bh)
+            if q is None:
+                continue
+            pts.append(((q[0] + 0.5) / step - 0.5, (q[1] + 0.5) / step - 0.5))
+            k = q[2]
+        if not pts or k is None:
+            continue
+        r = max(0.5, float(st.get("r", 20)) * k / step)
+        fe = min(max(float(st.get("feather", 0.5)), 0.0), 1.0)
+        sig = max(0.5, r * fe * 0.5)
+        core = max(0.5, r - 1.2 * sig)                   # so the soft edge ends about at the radius
+        pad = int(core + 3 * sig + 3)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, y0 = max(0, int(min(xs)) - pad), max(0, int(min(ys)) - pad)
+        x1, y1 = min(W, int(max(xs)) + pad + 2), min(H, int(max(ys)) + pad + 2)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        tmp = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        sh = 4                                            # sub-pixel drawing (1/16 px)
+        f = 1 << sh
+        P = np.array([[(px - x0) * f, (py - y0) * f] for px, py in pts], np.int32)
+        th = max(1, int(round(2 * core)))
+        if len(P) > 1:
+            cv2.polylines(tmp, [P.reshape(-1, 1, 2)], False, 255, th, cv2.LINE_AA, sh)
+        for px, py in P:
+            cv2.circle(tmp, (int(px), int(py)), int(round(core * f)), 255, -1, cv2.LINE_AA, sh)
+        t = tmp.astype(np.float32) / 255.0
+        if sig > 0.5:
+            t = cv2.GaussianBlur(t, (0, 0), sig)
+        t *= min(max(float(st.get("strength", 1.0)), 0.0), 1.0)
+        reg = layer[y0:y1, x0:x1]
+        if st.get("erase"):
+            reg *= (1 - t)
+        else:
+            np.maximum(reg, t, out=reg)
+    np.clip(layer, 0, 1, out=layer)
+    if len(_BRUSH_CACHE) > 6:
+        _BRUSH_CACHE.pop(next(iter(_BRUSH_CACHE)))
+    _BRUSH_CACHE[key] = (layer, step)
+    return layer, step
+
+
+def brush_sample(strokes, X, Y, ref, bw, bh):
+    if not strokes:
+        return None
+    layer, step = brush_layer(strokes, ref, bw, bh)
+    mx = ((np.asarray(X, np.float32) + 0.5) / step - 0.5).astype(np.float32)
+    my = ((np.asarray(Y, np.float32) + 0.5) / step - 0.5).astype(np.float32)
+    return cv2.remap(layer, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
 
 def range_mask(img, rng):

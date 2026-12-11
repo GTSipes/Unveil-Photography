@@ -803,6 +803,8 @@ def eir_stats(img, vis=0, ir=2, pct=8.0, lum_pct=50.0, a=0.5, b=1.0, c=0.12, vga
     lum = img.mean(2)
     ok = (img.min(2) > 0.02) & (img.max(2) < 0.95)
     m = (ok & (lum >= np.percentile(lum[ok], lum_pct))) if ok.sum() > 100 else (lum > 0)
+    if m.sum() < 5:                                       # (nearly) black: nothing to measure
+        m = np.ones(lum.shape, bool)
     eps = 1e-4
     lv = np.log(np.maximum(img[..., vis][m], eps) / np.maximum(img[..., ir][m], eps))
     sel = lv <= np.percentile(lv, pct)
@@ -888,6 +890,8 @@ def aero_stats(img, foliage=AERO_DEFAULT["foliage"], sky=AERO_DEFAULT["sky"], pc
     ok = (x.max(1) < 0.97) & (x.min(1) > 0.003)
     if ok.sum() < 200:
         ok = x.max(1) > 0
+    if ok.sum() < 20:                                     # (nearly) black: nothing to measure
+        ok = np.ones(len(x), bool)
     eps = 1e-5
     lv = np.log(np.maximum(x[:, 0], eps) / np.maximum(x[:, 2], eps))
 
@@ -926,24 +930,34 @@ def op_aero(img, st, whites=1.0, **_):
     M = np.asarray(st["M"], np.float32) / np.float32(st["hi"])
     y = cv2.transform(np.ascontiguousarray(x), M)
     out = to_gamma(np.clip(y, 0, 1))
+    # worked on one channel at a time (2-D arrays are much quicker than (h, w, 1) broadcasting)
+    o = list(cv2.split(out))
+    r, g, b = cv2.split(np.ascontiguousarray(img))
     # where the photo itself is clipped the colours can't be measured: white, as on film
-    top = img.max(2)
-    hl = np.clip((top - 0.92) / 0.06, 0, 1)[..., None]
+    top = cv2.max(cv2.max(r, g), b)
+    hl = np.clip((top - 0.92) * (1 / 0.06), 0, 1)
     if hl.any():
-        out = out * (1 - hl) + hl * np.maximum(out.max(2, keepdims=True), 0.9)
+        tgt = np.maximum(cv2.max(cv2.max(o[0], o[1]), o[2]), 0.9)
+        for c in range(3):
+            o[c] = o[c] + (tgt - o[c]) * hl
     if whites:
         # take the colour cast off bright, nearly neutral areas (clouds, snow): Kolari's White Neutralizer
-        lm = out.mean(2, keepdims=True)
-        sat = out.max(2, keepdims=True) - out.min(2, keepdims=True)
-        w = np.clip((lm - 0.55) / 0.25, 0, 1) * np.clip(1 - sat / 0.45, 0, 1)
+        lm = (o[0] + o[1] + o[2]) * (1 / 3)
+        sat = cv2.max(cv2.max(o[0], o[1]), o[2]) - cv2.min(cv2.min(o[0], o[1]), o[2])
+        w = np.clip((lm - 0.55) * (1 / 0.25), 0, 1) * np.clip(1 - sat * (1 / 0.45), 0, 1)
         # and areas that were bright and neutral in the photo itself (clouds: visible and infrared alike;
         # foliage is far from neutral there, so it keeps its colour)
-        ln = np.log(np.maximum(x, 1e-4))
-        dist = np.maximum(np.abs(ln[..., 0] - ln[..., 1]), np.abs(ln[..., 2] - ln[..., 1]))[..., None]
-        win = np.clip((img.mean(2, keepdims=True) - 0.6) / 0.2, 0, 1) * np.clip(1 - dist / 0.3, 0, 1)
-        w = np.maximum(w, win) * float(whites)
-        out = out * (1 - w) + np.maximum(lm, img.mean(2, keepdims=True)) * w
-    return out.astype(np.float32)
+        ln = [cv2.log(np.maximum(c, 1e-4)) for c in cv2.split(x)]
+        dist = cv2.max(cv2.absdiff(ln[0], ln[1]), cv2.absdiff(ln[2], ln[1]))
+        im = (r + g + b) * (1 / 3)
+        win = np.clip((im - 0.6) * (1 / 0.2), 0, 1) * np.clip(1 - dist * (1 / 0.3), 0, 1)
+        w = np.maximum(w, win)
+        if whites != 1.0:
+            w *= float(whites)
+        tgt = np.maximum(lm, im)
+        for c in range(3):
+            o[c] = o[c] + (tgt - o[c]) * w
+    return cv2.merge(o).astype(np.float32, copy=False)
 
 
 def step_margin(steps, full_width, scale):
