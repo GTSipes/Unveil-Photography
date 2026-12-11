@@ -1,4 +1,4 @@
-Unveil 1.5.1 - clean, review, develop and colour infrared photos and videos
+Unveil 1.5.2 - clean, review, develop and colour infrared photos and videos
 =========================================================================
 Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
 TIFF and video files).
@@ -17,6 +17,11 @@ Setting up on a computer (Windows 10/11)
 
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
+
+New in 1.5.2
+  - Clean tab > "CPU cores": how many of the computer's cores cleaning may use
+    (default: all but one). Unveil splits them between photos cleaned at once
+    and the work inside each photo; the label next to it shows the split.
 
 New in 1.5.1
   - Cleaning RAWs is faster (about a third less time per photo), and 16-bit

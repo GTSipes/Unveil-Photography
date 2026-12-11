@@ -161,7 +161,7 @@ def _save_rgb_direct(path, rgb, info, quality):
             rgb = (rgb >> 8).astype(np.uint8)
         elif ext in (".tif", ".tiff"):
             import ir_tiff                          # Deflate on several threads: smaller and quicker
-            ir_tiff.write_rgb16(path, rgb)
+            ir_tiff.write_rgb16(path, rgb, workers=cpu_threads())
             return
         else:
             cv2.imwrite(str(path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
@@ -567,7 +567,8 @@ def clamp_impulses(mosaic, protect=3.0, margin=2.5):
         score[i::2, j::2] = dev / noise
         planes[ij] = (p, nb[1], nb[6], noise)
     quads = [(0, 0), (0, 1), (1, 0), (1, 1)]
-    with ThreadPoolExecutor(4) as ex:
+    nt = min(4, cpu_threads())
+    with ThreadPoolExecutor(nt) as ex:
         list(ex.map(plane, quads))
     # strongest positive deviation among the 8 adjacent (other-colour) photosites
     k = np.ones((3, 3), np.uint8)
@@ -588,7 +589,7 @@ def clamp_impulses(mosaic, protect=3.0, margin=2.5):
             sub = mosaic[i::2, j::2]
             ch = hi | lo
             sub[ch] = np.round(q[ch]).astype(mosaic.dtype)
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(nt) as ex:
         list(ex.map(fix, quads))
 
 
@@ -598,6 +599,15 @@ def _mad_sigma(a):
     if a.size > 400_000:
         a = a[::4, ::4]
     return 1.4826 * float(np.median(np.abs(a))) + 1e-6
+
+
+THREADS = [0]          # threads one photo may use (0 = every core); the Clean tab's "CPU cores" sets it
+
+
+def cpu_threads():
+    """Threads for work inside one photo: the user's choice, else every core."""
+    n = THREADS[0] or os.cpu_count() or 2
+    return max(1, int(n))
 
 
 def _shrink_add(rec, band, t):
@@ -614,12 +624,16 @@ def _shrink_add(rec, band, t):
         part(rec, band)
         return
     from concurrent.futures import ThreadPoolExecutor
-    step = max(64, -(-h // 6))
-    with ThreadPoolExecutor(6) as ex:
+    n = cpu_threads()
+    if n <= 1:
+        part(rec, band)
+        return
+    step = max(64, -(-h // n))
+    with ThreadPoolExecutor(n) as ex:
         list(ex.map(lambda y: part(rec[y:y + step], band[y:y + step]), range(0, h, step)))
 
 
-def denoise(rgb, strength=1.0, chroma=1.0, levels=4):
+def denoise(rgb, strength=1.0, chroma=1.0, levels=4, threads=None):
     """Multi-scale noise reduction for a rendered RGB image (uint8 or uint16).
     The noise level is measured from the image itself, so clean (low-ISO,
     bright) images are barely touched and noisy ones are smoothed more.
@@ -627,6 +641,13 @@ def denoise(rgb, strength=1.0, chroma=1.0, levels=4):
     Colour: median filter + much stronger thresholding (removes colour speckle)."""
     if strength <= 0 and chroma <= 0:
         return rgb
+    if threads:                                       # for this call only
+        keep = THREADS[0]
+        THREADS[0] = int(threads)
+        try:
+            return denoise(rgb, strength, chroma, levels)
+        finally:
+            THREADS[0] = keep
     maxv = 65535.0 if rgb.dtype == np.uint16 else 255.0
     P = 32                                            # mirrored margin: no edge artefacts
     padded = cv2.copyMakeBorder(rgb, P, P, P, P, cv2.BORDER_REFLECT_101)
@@ -659,7 +680,7 @@ def denoise(rgb, strength=1.0, chroma=1.0, levels=4):
             ch = rec
         chans[c] = ch
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(3) as ex:
+    with ThreadPoolExecutor(min(3, cpu_threads())) as ex:
         list(ex.map(channel, range(3)))
     out = cv2.cvtColor(cv2.merge(chans), cv2.COLOR_YCrCb2RGB)[P:-P, P:-P]
     # back to 8/16 bits: OpenCV rounds and clips to the range itself
@@ -2309,12 +2330,30 @@ def available_memory_gb():
         return None
 
 
-def auto_workers(files):
-    """Parallel jobs: one per spare CPU core, limited by free memory
-    (a 12 MP raw file needs ~1.3 GB while it is being processed)."""
-    import os
+def core_budget(cpu_cores=0):
+    """CPU cores cleaning may use: the user's choice, or every core but one
+    (left for the window and everything else on the computer)."""
     cpus = os.cpu_count() or 2
-    n = max(1, cpus - 1)
+    if cpu_cores and int(cpu_cores) > 0:
+        return max(1, min(int(cpu_cores), cpus))
+    return max(1, cpus - 1)
+
+
+def plan_cores(files, workers=0, cpu_cores=0):
+    """How to spend the cores: (files at once, threads per file). Several files at
+    once is the quickest way through a batch, but each needs ~1.4 GB of memory, so
+    when memory (or a short list) limits that, each file gets more threads instead
+    - noise reduction, the impulse clamp, rendering and TIFF writing all use them."""
+    budget = core_budget(cpu_cores)
+    n = min(int(workers), budget) if workers else auto_workers(files, budget)
+    n = max(1, min(n, len(files) or 1))
+    return n, max(1, budget // n)
+
+
+def auto_workers(files, cores=None):
+    """Parallel jobs: one per spare CPU core (or per core of `cores`), limited by
+    free memory (a 12 MP raw file needs ~1.3 GB while it is being processed)."""
+    n = cores or core_budget()
     per_job = 1.4 if any(is_raw(f) for f in files) else 0.6
     mem = available_memory_gb()
     if mem:
@@ -2325,11 +2364,12 @@ def auto_workers(files):
 _W = {}
 
 
-def _worker_init(maps, args, out_dir):
+def _worker_init(maps, args, out_dir, threads=1):
     _W.update(maps=maps, args=args, out_dir=out_dir)
     global ARGS
     ARGS = args
-    cv2.setNumThreads(1)                            # the processes already use every core
+    THREADS[0] = threads                            # this file's share of the cores
+    cv2.setNumThreads(threads)
 
 
 def _worker_run(f):
@@ -2363,22 +2403,24 @@ def process_files(files, maps, args, out_dir, workers=None, on_event=None, cance
     total = len(files)
     emit = on_event or (lambda kind, p: print(p[4], end="") if kind == "file" else None)
     emit("start", total)
-    n = workers or auto_workers(files)
+    n, threads = plan_cores(files, workers or getattr(args, "workers", 0), getattr(args, "cpu_cores", 0))
     done = 0
     if n <= 1:
-        _worker_init(maps, args, out_dir)
-        cv2.setNumThreads(0)
+        keep = THREADS[0], cv2.getNumThreads()
+        _worker_init(maps, args, out_dir, threads)
         for f in files:
             if cancel is not None and cancel.is_set():
                 break
             f, ok, text, secs, dst, dg = _worker_run(f)
             done += 1
             emit("file", (done, total, f, ok, text, secs, dst, dg))
+        THREADS[0] = keep[0]
+        cv2.setNumThreads(keep[1])
     else:
         import multiprocessing as mp
         # "spawn" starts each worker fresh (Windows always does this). Forking a
         # process whose OpenCV thread pool is already running can deadlock.
-        with cf.ProcessPoolExecutor(max_workers=n, initializer=_worker_init, initargs=(maps, args, out_dir),
+        with cf.ProcessPoolExecutor(max_workers=n, initializer=_worker_init, initargs=(maps, args, out_dir, threads),
                                     mp_context=mp.get_context("spawn")) as ex:
             pending = {ex.submit(_worker_run, f) for f in files}
             try:
@@ -2410,7 +2452,7 @@ def do_fix(files, maps, args):
         print("Nothing to clean - every file already has a cleaned copy." if args.skip_existing
               else "Nothing to clean (only files in the output folder were found).")
         return
-    n = args.workers or auto_workers(files)
+    n = plan_cores(files, args.workers, getattr(args, "cpu_cores", 0))[0]
     model = SpeedModel()
     items = plan_order(scan_files(files, args), model)
     sizes = SizeModel()
@@ -2603,6 +2645,9 @@ def build_parser():
                         help="free-text note stored in the diagnostics log (filter, lighting, white balance...)")
         sp.add_argument("--skip-existing", action="store_true",
                         help="leave out files whose cleaned copy already exists in the output folder")
+        sp.add_argument("--cpu-cores", type=int, default=0,
+                        help="CPU cores cleaning may use (0 = all but one); shared between files "
+                             "cleaned at once and threads within each file")
         sp.add_argument("--workers", type=int, default=0,
                         help="files processed in parallel (0 = automatic, from CPU cores and free memory)")
         sp.add_argument("--nr", type=float, default=1.0,

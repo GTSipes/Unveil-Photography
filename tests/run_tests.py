@@ -1975,6 +1975,37 @@ def _():
     return "same result as the one-plane-at-a-time version"
 
 
+@check("CPU cores: shared between photos and threads; noise reduction the same on any number of cores")
+def _():
+    import os as _os
+    real_cpu, real_mem = _os.cpu_count, H.available_memory_gb
+    try:
+        _os.cpu_count = lambda: 16
+        H.available_memory_gb = lambda: 64.0
+        raws = [Path(f"DSC_{i:04d}.NEF") for i in range(40)]
+        assert H.plan_cores(raws) == (15, 1)                     # big batch: one photo per core
+        assert H.plan_cores(raws[:3]) == (3, 5)                  # few photos: more cores each
+        assert H.plan_cores(raws[:1]) == (1, 15)
+        assert H.plan_cores(raws, cpu_cores=4) == (4, 1)         # the user's limit
+        assert H.plan_cores(raws[:1], cpu_cores=4) == (1, 4)
+        assert H.plan_cores(raws, workers=2, cpu_cores=8) == (2, 4)
+        assert H.plan_cores(raws, cpu_cores=99) == (16, 1)
+        H.available_memory_gb = lambda: 5.0                      # memory for 2 RAWs at once
+        assert H.plan_cores(raws) == (2, 7), H.plan_cores(raws)
+    finally:
+        _os.cpu_count, H.available_memory_gb = real_cpu, real_mem
+    rng = np.random.default_rng(4)
+    img = np.clip(cv2.GaussianBlur(rng.random((1500, 1100, 3)).astype(np.float32), (0, 0), 4) * 50000 +
+                  rng.normal(0, 900, (1500, 1100, 3)), 0, 65535).astype(np.uint16)
+    one = H.denoise(img, 1.0, 1.0, threads=1)
+    t = time.time()
+    for th in (2, 3, 8):
+        assert np.array_equal(one, H.denoise(img, 1.0, 1.0, threads=th)), th
+    small = img[:70, :90].copy()
+    assert np.array_equal(H.denoise(small, 1, 1, threads=1), H.denoise(small, 1, 1, threads=8))
+    return f"same result on 1, 2, 3 and 8 cores ({(time.time() - t) / 3:.2f}s each)"
+
+
 @check("crash recorder: harmless Windows notices switch it off, real crashes are kept")
 def _():
     import faulthandler

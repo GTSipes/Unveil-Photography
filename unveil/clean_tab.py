@@ -5,6 +5,7 @@ IR_Hotpixel_Cleaner.pyw), so both clean identically and share the queue,
 settings and history."""
 from __future__ import annotations
 
+import os
 import queue
 import time
 from pathlib import Path
@@ -128,10 +129,25 @@ class CleanTab(QtWidgets.QWidget):
         for c in (self.skip_chk, self.blur_chk, self.detect_chk, self.detect_iso_chk, self.newonly_chk,
                   self.diag_chk):
             s.row(c)
+        ncpu = os.cpu_count() or 2
+        self.cores = QtWidgets.QSpinBox()
+        self.cores.setRange(0, ncpu)
+        self.cores.setSpecialValueText(f"All but one ({max(1, ncpu - 1)})")
+        self.cores.setToolTip(f"How many of this computer's {ncpu} CPU cores (threads) cleaning may use. "
+                              "Fewer leaves the computer quicker for other things while a batch runs; "
+                              "Unveil shares them between photos cleaned at once and the work inside each "
+                              "photo (noise reduction, rendering, saving).")
+        self.cores_lbl = QtWidgets.QLabel()
+        s.row(self.cores, self.cores_lbl, None, label="CPU cores")
         self.workers = QtWidgets.QSpinBox()
         self.workers.setRange(0, 64)
         self.workers.setSpecialValueText("Auto")
+        self.workers.setToolTip("Photos cleaned at the same time. Auto: as many as the cores and free "
+                                "memory allow (each RAW needs about 1.4 GB); the rest of the cores speed up "
+                                "each photo instead.")
         s.row(self.workers, None, label="Parallel files")
+        self.cores.valueChanged.connect(self._show_cores)
+        self.workers.valueChanged.connect(self._show_cores)
         col.addWidget(s)
         col.addStretch(1)
 
@@ -150,6 +166,7 @@ class CleanTab(QtWidgets.QWidget):
             w.toggled.connect(later)
         self.bright.valueChanged.connect(later)
         self.workers.valueChanged.connect(later)
+        self.cores.valueChanged.connect(later)
 
         # --- right: actions, queue, log
         right = QtWidgets.QWidget()
@@ -212,6 +229,8 @@ class CleanTab(QtWidgets.QWidget):
         self.newonly_chk.setChecked(bool(s.get("new_only")))
         self.diag_chk.setChecked(bool(s.get("diagnostics")))
         self.workers.setValue(int(s.get("workers") or 0))
+        self.cores.setValue(int(s.get("cpu_cores") or 0))
+        self._show_cores()
 
     def settings(self):
         s = dict(core.load_settings())        # keep keys this tab doesn't show
@@ -223,8 +242,14 @@ class CleanTab(QtWidgets.QWidget):
                  blur_check=self.blur_chk.isChecked(), detect_each=self.detect_chk.isChecked(),
                  detect_each_iso=1600 if self.detect_iso_chk.isChecked() else 0,
                  new_only=self.newonly_chk.isChecked(), diagnostics=self.diag_chk.isChecked(),
-                 workers=int(self.workers.value()))
+                 workers=int(self.workers.value()), cpu_cores=int(self.cores.value()))
         return s
+
+    def _show_cores(self, *_):
+        """How the chosen cores will be used, for a typical batch of RAWs."""
+        n, t = H.plan_cores([Path("x.nef")] * 64, self.workers.value(), self.cores.value())
+        self.cores_lbl.setText(f"{n} photo{'s' if n != 1 else ''} at a time, {t} core{'s' if t != 1 else ''} "
+                               f"each")
 
     def _save(self, *_):
         self.save_timer.stop()

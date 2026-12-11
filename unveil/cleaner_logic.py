@@ -31,7 +31,7 @@ RAW_FORMATS = {"TIFF (16-bit)": "tif", "DNG (stays raw)": "dng", "TIFF + DNG (bo
 DEFAULTS = {
     "input": "", "output": "", "map": str(HERE / "hotpixels_D90.npz"),
     "recursive": False, "raw_format": "TIFF (16-bit)", "bright_stops": 0.0,
-    "noise": "Normal", "detect_each": False, "detect_each_iso": 1600, "workers": 0, "new_only": True,
+    "noise": "Normal", "detect_each": False, "detect_each_iso": 1600, "workers": 0, "cpu_cores": 0, "new_only": True,
     "skip_existing": True, "diagnostics": False, "diag_note": "", "drag_drop": True,
     "raw_wb": "As shot (camera)", "layout": "Folder per camera folder", "blur_check": False,
 }
@@ -76,7 +76,7 @@ def save_settings(s):
 
 # ------------------------------------------------------------------ queue
 QUEUE_KEYS = ("input", "output", "map", "recursive", "layout", "raw_format", "raw_wb", "bright_stops", "noise",
-              "detect_each", "detect_each_iso", "workers", "skip_existing", "diagnostics", "diag_note", "blur_check")
+              "detect_each", "detect_each_iso", "workers", "cpu_cores", "skip_existing", "diagnostics", "diag_note", "blur_check")
 
 
 def queue_path():
@@ -150,7 +150,7 @@ def build_args(s, mode="fix", set_global=True):
             "--layout", LAYOUT_CHOICES.get(s.get("layout"), "folders"),
             "--bright", f"{2 ** float(s['bright_stops']):.4f}",
             "--nr", str(nr), "--nr-chroma", str(nrc),
-            "--workers", str(int(s["workers"]))]
+            "--workers", str(int(s["workers"])), "--cpu-cores", str(int(s.get("cpu_cores") or 0))]
     if s["recursive"]:
         argv.append("--recursive")
     if s["detect_each"]:
@@ -224,7 +224,7 @@ def plan_set(s, model):
     found, already = len(files), []
     if files and s.get("skip_existing"):
         files, already = H.split_done(files, args, out_dir, H.History(out_dir))
-    n = (args.workers or H.auto_workers(files)) if files else 1
+    n = H.plan_cores(files, args.workers, args.cpu_cores)[0] if files else 1
     items = H.plan_order(H.scan_files(files, args), model) if files else []
     return {"items": items, "workers": n, "out_dir": out_dir, "found": found, "already": len(already)}
 
@@ -1042,7 +1042,7 @@ class Runner:
                     log("Nothing to clean - every file already has a cleaned copy.")
                     self.q.put(("summary", "Nothing new to clean."))
                     return True
-            n = args.workers or H.auto_workers(files)
+            n = H.plan_cores(files, args.workers, args.cpu_cores)[0]
             model, sizes = H.SpeedModel(), H.SizeModel()
             items = H.plan_order(H.scan_files(files, args), model)     # longest jobs first
             log(f"{'Would clean' if mode == 'estimate' else 'Cleaning'} {len(items)} file{'s' if len(items) != 1 else ''}:")
