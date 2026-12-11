@@ -1,4 +1,4 @@
-Unveil 1.0 - clean, review, develop and colour infrared photos and videos
+Unveil 1.4 - clean, review, develop and colour infrared photos and videos
 =========================================================================
 Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
 TIFF and video files).
@@ -18,6 +18,17 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.4
+  - Night sky: Combine > Stack night-sky frames (lined up by their stars,
+    satellite and plane trails removed); Develop looks "Night sky ..." (gradient
+    removal, star colour, arcsinh stretch, green removal, smaller stars) and
+    "Nebula ..." (HOO, Foraxx, gold-blue for dual-band filters; H-alpha mono).
+  - NDVI plant-health maps for blue + IR and red + IR filters.
+  - Looks for Kolari IR Chrome and Candy Chrome, and Soft/Deep Pink and Deep Gold
+    foliage for 550-665nm filters; "Aerochrome by white balance" (1.3.1).
+  - New filter tags: 550nm, IR Chrome, Candy Chrome, Blue + IR, Red + IR,
+    H-alpha, dual-band.
+
 What's in this folder
   Install.bat           Windows setup (see above)          install.sh / uninstall.sh  Linux
   Start_Unveil.bat      start Unveil (no console window)
@@ -26,6 +37,8 @@ What's in this folder
   Unveil.pyw            the program            unveil\  its windows and tabs
   ir_hotpixel_fix.py    hot-pixel cleaning engine (also works from the command line)
   ir_color.py           colour engine: looks, Aerochrome film map, Photoshop actions
+  ir_astro.py           night sky: star alignment, stacking, astro Develop steps
+  ir_ndvi.py            NDVI plant-health maps
   ir_focus.py           blur check and per-camera blur models
   hotpixels_D90.npz     the D90's hot-pixel map
   Models\               face model (blur check) and starting blur models (Models\blur)

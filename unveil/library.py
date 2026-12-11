@@ -32,6 +32,12 @@ FILTERS = {
     "720": ("Hoya R72 / 720nm", "Hoya R72 infrared", "720"),
     "full": ("Full spectrum (no filter)", "As shot (camera)", "full"),
     "uv": ("UV bandpass", "As shot (camera)", "uv"),
+    "irchrome": ("Kolari IR Chrome", "As shot (camera)", "irchrome"),
+    "candy": ("Kolari Candy Chrome", "As shot (camera)", "candy"),
+    "blueir": ("Blue + IR (NDVI, Super Blue)", "As shot (camera)", "blueir"),
+    "redir": ("Red + IR dual-band (NDVI)", "As shot (camera)", "redir"),
+    "ha": ("H-alpha narrowband (night sky)", "As shot (camera)", "ha"),
+    "dual": ("Dual-band H-alpha + OIII (night sky)", "As shot (camera)", "dual"),
 }
 LABELS = ["red", "yellow", "green", "blue", "purple"]          # Darktable's colour label order
 LABEL_COLORS = {"red": "#e5534b", "yellow": "#d6c24a", "green": "#57ab5a", "blue": "#539bf5", "purple": "#b083f0"}

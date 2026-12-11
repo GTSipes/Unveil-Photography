@@ -960,6 +960,12 @@ def step_margin(steps, full_width, scale):
         elif s.get("op") == "local":
             import ir_tone as T
             m += T.local_margin(s.get("adjustments"), full_width, scale)
+        elif s.get("op") == "star_reduce":
+            import ir_astro as AS
+            m += AS.star_margin(full_width, scale)
+        elif s.get("op") == "scnr":
+            import ir_astro as AS
+            m += AS.SCNR_MARGIN
         else:
             m += R.detail_margin(s, full_width, scale)
     return m
@@ -1010,6 +1016,43 @@ def run_step(img, s, ctx, i):
         if ctx.get("measure") or i not in stats:
             stats[i] = eir_stats(img, **_eir_args(s))
         out = op_eir(img, stats[i], **_eir_args(s))
+    elif op in ("astro_bg", "astro_stretch", "star_reduce", "nb_extract"):
+        import ir_astro as AS
+        stats = ctx.setdefault("stats", {})
+        fw, sc = ctx.get("full_width", img.shape[1]), ctx.get("scale", 1.0)
+        if ctx.get("measure") or i not in stats:
+            if op == "astro_bg":
+                stats[i] = AS.bg_stats(img, s.get("degree", 2), s.get("grid", 24), s.get("gradient", True),
+                                       s.get("neutral", True), s.get("star_color", True))
+            elif op == "astro_stretch":
+                stats[i] = AS.stretch_stats(img, s.get("target", 0.12), s.get("black", 2.8))
+            elif op == "star_reduce":
+                stats[i] = AS.stars_stats(img, fw, sc)
+            else:
+                stats[i] = AS.nb_stats(img, s.get("mode", "hoo"))
+        if op == "astro_bg":
+            out = AS.op_bg(img, stats[i], ctx)
+        elif op == "astro_stretch":
+            out = AS.op_stretch(img, stats[i])
+        elif op == "star_reduce":
+            out = AS.op_stars(img, stats[i], fw, sc, s.get("amount", 0.6))
+        else:
+            out = AS.op_nb(img, stats[i], s.get("mode", "hoo"))
+    elif op == "ndvi":
+        import ir_ndvi as NV
+        a = {k: s.get(k, v) for k, v in (("mode", "blue"), ("ir_in_blue", 0.0))}
+        stats = ctx.setdefault("stats", {})
+        if ctx.get("measure") or i not in stats:
+            stats[i] = NV.stats(img, a["mode"], a["ir_in_blue"], s.get("auto", True), s.get("lo", -0.2),
+                                s.get("hi", 0.9))
+        out = NV.op_ndvi(img, stats[i], a["mode"], a["ir_in_blue"], s.get("scale", "classic"),
+                         s.get("overlay", 0.0))
+    elif op == "scnr":
+        import ir_astro as AS
+        out = AS.op_scnr(img, s.get("amount", 1.0))
+    elif op == "nb_palette":
+        import ir_astro as AS
+        out = AS.op_palette(img, s.get("palette", "foraxx"))
     elif op == "aero":
         stats = ctx.setdefault("stats", {})
         if ctx.get("measure") or i not in stats:
@@ -1124,7 +1167,8 @@ def measure(steps, analysis_img, full_width, extra=None):
     return ctx
 
 
-AUTO_OPS = ("auto_levels", "eir", "aero", "dehaze", "local")      # steps whose values are measured on the whole photo
+AUTO_OPS = ("auto_levels", "eir", "aero", "astro_bg", "astro_stretch", "star_reduce", "nb_extract", "ndvi",
+            "dehaze", "local")      # steps whose values are measured on the whole photo
 RENDER_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))   # strips coloured at once (memory: ~0.5 GB each)
 
 
@@ -1259,7 +1303,8 @@ def _steps(*steps):
     return [dict(st) for st in steps]
 
 
-# "filters": which filters a look suits (full, 550, 590, 665, 720, uv, any); the Develop
+# "filters": which filters a look suits (full, 550, 590, 665, 720, uv, vis, irchrome, candy, ha, dual,
+# blueir, redir, any); the Develop
 # tab will use it to list the right looks first.
 BUILTIN_PRESETS = [
     {"name": "Original (no changes)", "params": {}, "filters": ["any"]},
@@ -1304,6 +1349,120 @@ BUILTIN_PRESETS = [
               "more orange before the swap).",
      "params": {}, "steps": _steps({"op": "aero", "label": "Aerochrome white balance (blue sky)",
                                     "sky": [0.80, 0.52, 0.28]}, SWAP_STEP)},
+    {"name": "Soft pink foliage - 550nm to 665nm (like Kolari's Soft Pink LUT)", "filters": ["550", "590", "665"],
+     "about": "Red/blue swap and auto levels, then the yellow-orange foliage turned candy pink; the sky stays "
+              "pale blue-turquoise. Tuned on Super Color 590nm photos.",
+     "params": {"mixer": SWAP_RB, "auto_levels": True,
+                "ranges": _rng(Yellows={"hue": -60, "sat": 25}, Reds={"hue": -25, "sat": 25}, Magentas={"sat": 15})}},
+    {"name": "Deep pink foliage - 550nm to 665nm (like Kolari's Deep Pink LUT)", "filters": ["550", "590", "665"],
+     "about": "As Soft pink, denser and more saturated pink, a little more colour in the sky.",
+     "params": {"mixer": SWAP_RB, "auto_levels": True,
+                "ranges": _rng(Yellows={"hue": -75, "sat": 35}, Reds={"hue": -35, "sat": 35}, Magentas={"sat": 25},
+                               Cyans={"sat": 15})}},
+    {"name": "Deep gold foliage - 550nm to 665nm (like Kolari's Deep Gold LUT)", "filters": ["550", "590", "665"],
+     "about": "Red/blue swap and auto levels, then the foliage pushed to a rich gold.",
+     "params": {"mixer": SWAP_RB, "auto_levels": True,
+                "ranges": _rng(Yellows={"hue": -6, "sat": 55}, Reds={"hue": 18, "sat": 35}, Blues={"sat": 10})}},
+    {"name": "IR Chrome - soft red (Kolari IR Chrome filter)", "filters": ["irchrome"],
+     "about": "For Kolari's IR Chrome filter (Aerochrome colours straight out of the camera after a grey-card "
+              "custom white balance - no swap). Like Kolari's Soft IR Chrome LUT: the orange the filter gives "
+              "vegetation moved back to bright red, other colours left alone. Starting values - not yet "
+              "checked on IR Chrome photos.",
+     "params": {"ranges": _rng(Yellows={"hue": -30, "sat": 10}, Reds={"hue": -8, "sat": 15})}},
+    {"name": "IR Chrome - deep red (Kolari IR Chrome filter)", "filters": ["irchrome"],
+     "about": "As Soft red, with more intense, saturated reds (like Kolari's Deep IR Chrome LUT).",
+     "params": {"saturation": 8, "ranges": _rng(Yellows={"hue": -40, "sat": 30}, Reds={"hue": -12, "sat": 35},
+                                                Magentas={"sat": 10})}},
+    {"name": "Candy Chrome - pink foliage, turquoise sky (Kolari Candy Chrome)", "filters": ["candy"],
+     "about": "For Kolari's Candy Chrome filter after a grey-card custom white balance: the red/blue swap "
+              "gives pink foliage and turquoise skies and water (Kolari); auto levels and a little extra "
+              "saturation - varied reds, fuchsia and pinks, like the CandyChrome Original LUT. Starting values "
+              "- not yet checked on Candy Chrome photos.",
+     "params": {"mixer": SWAP_RB, "auto_levels": True,
+                "ranges": _rng(Reds={"sat": 10}, Magentas={"sat": 10}, Cyans={"sat": 15})}},
+    {"name": "Candy Chrome - deep pink (Kolari Candy Chrome)", "filters": ["candy"],
+     "about": "Candy Chrome with denser, more saturated pinks (like Kolari's CandyChrome Pink deep LUT).",
+     "params": {"mixer": SWAP_RB, "auto_levels": True,
+                "ranges": _rng(Reds={"hue": -15, "sat": 30}, Magentas={"sat": 30}, Yellows={"hue": -40, "sat": 20},
+                               Cyans={"sat": 20})}},
+    {"name": "Candy Chrome - yellow foliage (Kolari Candy Chrome)", "filters": ["candy"],
+     "about": "Candy Chrome with the pink foliage turned yellow-gold (like Kolari's CandyChrome Yellow LUT).",
+     "params": {"mixer": SWAP_RB, "auto_levels": True,
+                "ranges": _rng(Reds={"hue": 40, "sat": 25}, Magentas={"hue": 70, "sat": 15}, Yellows={"sat": 30})}},
+    {"name": "NDVI plant health - brown to green (Blue + IR filter)", "filters": ["blueir"],
+     "about": "Plant health map from one photo through a blue + infrared filter (Kolari NDVI Blue IR, LifePixel "
+              "Super Blue, Public Lab Infragram): NDVI = (NIR - blue) / (NIR + blue). Healthy leaves dark "
+              "green, stressed or sparse plants yellow, soil and wood brown, water blue-grey. The colours "
+              "span this photo's own range (best for seeing differences within one scene). White balance on "
+              "a grey card or white paper first.",
+     "params": {}, "steps": _steps({"op": "ndvi", "label": "NDVI", "scale": "classic"})},
+    {"name": "NDVI plant health - Fastie colours (Blue + IR filter)", "filters": ["blueir"],
+     "about": "The same NDVI with Public Lab's Infragram 'Fastie' scale: non-plants grey to white, plants "
+              "blue to green to yellow to red as they get healthier. Fixed range -0.2 to 0.9, so photos can "
+              "be compared.",
+     "params": {}, "steps": _steps({"op": "ndvi", "label": "NDVI (Fastie)", "scale": "fastie", "auto": False,
+                                    "lo": -0.2, "hi": 0.9})},
+    {"name": "NDVI plant health - heat over the photo (Blue + IR filter)", "filters": ["blueir"],
+     "about": "NDVI as a heat scale laid over the photo's own light and shade, so leaves and branches stay "
+              "readable.",
+     "params": {}, "steps": _steps({"op": "ndvi", "label": "NDVI (heat, over the photo)", "scale": "heat",
+                                    "overlay": 0.7})},
+    {"name": "NDVI plant health - brown to green (Red + IR dual-band filter)", "filters": ["redir"],
+     "about": "For a red + near-infrared dual-band filter (e.g. 660 / 850nm): the blue pixels record only "
+              "NIR, the red pixels red + NIR, so NDVI = (NIR - red) / (NIR + red) - the classic satellite "
+              "formula.",
+     "params": {}, "steps": _steps({"op": "ndvi", "label": "NDVI", "mode": "red", "scale": "classic"})},
+    {"name": "Blue + IR false colour (blue sky, gold foliage)", "filters": ["blueir"],
+     "about": "Not NDVI: a landscape look from the same blue + IR filter, like a 590nm filter after the swap "
+              "(Kolari): infrared to red, blue to blue, their mix to green - gold foliage, blue sky.",
+     "params": {"mixer": [[100, 0, 0], [50, 0, 50], [0, 0, 100]], "auto_levels": True}},
+    {"name": "Night sky - natural colour (stacked deep sky)", "filters": ["vis", "full", "ha", "dual"],
+     "about": "For a stacked deep-sky photo (Combine tab > Stack night-sky frames) or a single long exposure: "
+              "removes the light-pollution gradient, makes the sky neutral and the stars' colours balanced, "
+              "then an arcsinh stretch brings up faint nebulae without blowing the stars; green cast removed. "
+              "A full-spectrum camera records H-alpha strongly, so emission nebulae come out deep red. Use a "
+              "UV/IR cut (or astro) filter, or stars bloat and turn pink from infrared.",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky background"},
+                                   {"op": "astro_stretch", "label": "Stretch"},
+                                   {"op": "scnr", "label": "Remove green", "amount": 0.8})},
+    {"name": "Night sky - natural colour, smaller stars", "filters": ["vis", "full"],
+     "about": "As the natural colour look, with the stars made smaller so nebulae and galaxies stand out.",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky background"},
+                                   {"op": "astro_stretch", "label": "Stretch", "target": 0.14},
+                                   {"op": "scnr", "label": "Remove green", "amount": 0.8},
+                                   {"op": "star_reduce", "label": "Smaller stars", "amount": 0.6})},
+    {"name": "Night sky - Milky Way landscape (gentle)", "filters": ["vis", "full"],
+     "about": "For a single wide shot with the ground in it: no gradient removal (the ground would upset it), "
+              "just a neutral sky, balanced star colours and a gentle stretch.",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky colour", "gradient": False},
+                                   {"op": "astro_stretch", "label": "Gentle stretch", "target": 0.13, "black": 3.0},
+                                   {"op": "scnr", "label": "Remove green", "amount": 0.6})},
+    {"name": "Nebula - HOO bicolour (dual-band filter)", "filters": ["dual"],
+     "about": "For a dual-band (H-alpha + OIII) filter such as the Optolong L-eXtreme or L-eNhance on a colour "
+              "camera: H-alpha (red pixels) in red, OIII (green and blue pixels) in green and blue - red "
+              "nebula with teal-blue cores. OIII is lifted to match H-alpha.",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky background", "star_color": False},
+                                   {"op": "nb_extract", "label": "H-alpha and OIII", "mode": "hoo"},
+                                   {"op": "astro_stretch", "label": "Stretch", "target": 0.10})},
+    {"name": "Nebula - Foraxx palette (dual-band filter)", "filters": ["dual"],
+     "about": "Paul Hancock's Foraxx dynamic palette from the same H-alpha + OIII data: gold where H-alpha is "
+              "strong, blue OIII, and the mix decided pixel by pixel - often more striking than HOO.",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky background", "star_color": False},
+                                   {"op": "nb_extract", "label": "H-alpha and OIII", "mode": "hoo"},
+                                   {"op": "astro_stretch", "label": "Stretch", "target": 0.10},
+                                   {"op": "nb_palette", "label": "Foraxx palette", "palette": "foraxx"})},
+    {"name": "Nebula - gold and blue (dual-band filter)", "filters": ["dual"],
+     "about": "H-alpha shown gold-orange and OIII blue (a Hubble-like bicolour from a dual-band filter).",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky background", "star_color": False},
+                                   {"op": "nb_extract", "label": "H-alpha and OIII", "mode": "hoo"},
+                                   {"op": "astro_stretch", "label": "Stretch", "target": 0.10},
+                                   {"op": "nb_palette", "label": "Gold and blue", "palette": "goldblue"})},
+    {"name": "Nebula - H-alpha black and white (H-alpha filter)", "filters": ["ha"],
+     "about": "For an H-alpha narrowband filter (works even under city lights and moonlight): the red pixels "
+              "carry the signal, shown as a stretched black and white.",
+     "params": {}, "steps": _steps({"op": "astro_bg", "label": "Sky background", "star_color": False},
+                                   {"op": "nb_extract", "label": "H-alpha", "mode": "ha"},
+                                   {"op": "astro_stretch", "label": "Stretch", "target": 0.10})},
     {"name": "Aerochrome film map - Super Color 590nm", "filters": ["590"],
      "about": "Maps the photo the way Aerochrome film recorded it: infrared to red, visible red to green and "
               "blue. White balance is measured automatically on the most infrared-pure pixels (foliage). "
@@ -1863,6 +2022,31 @@ def describe_step(s):
                (f", {len(s.get('ranges', []))} colour range(s)" if s.get("ranges") else "")
     if op == "auto_levels":
         return f"{lab}: automatic (" + ("each channel" if s.get("per_channel", True) else "contrast only") + ")"
+    if op == "ndvi":
+        import ir_ndvi as NV
+        src = "blue pixels = NIR, red - blue = red (red + IR filter)" if s.get("mode") == "red" else \
+            "red pixels = NIR, blue pixels = blue (blue + IR filter)"
+        rng = "the photo's own range" if s.get("auto", True) else f"{s.get('lo', -0.2):+.2f} to {s.get('hi', 0.9):+.2f}"
+        return f"{lab}: (NIR - visible) / (NIR + visible), {src}; colours {NV.SCALE_NAMES.get(s.get('scale', 'classic'))}" \
+               f" across {rng}" + (f", over the photo {float(s.get('overlay', 0)) * 100:.0f}%" if s.get("overlay") else "")
+    if op == "astro_bg":
+        return f"{lab}: " + ("sky gradient removed (smooth surface, degree " + str(s.get("degree", 2)) + "), "
+                             if s.get("gradient", True) else "") + \
+            ("sky made neutral" if s.get("neutral", True) else "sky level kept") + \
+            (", star colours balanced" if s.get("star_color", True) else "")
+    if op == "astro_stretch":
+        return f"{lab}: arcsinh stretch, sky to {float(s.get('target', 0.12)) * 100:.0f}%, black point " \
+               f"{float(s.get('black', 2.8)):.1f} noise levels under the sky"
+    if op == "scnr":
+        return f"{lab}: remove green {float(s.get('amount', 1.0)) * 100:.0f}%"
+    if op == "star_reduce":
+        return f"{lab}: stars smaller {float(s.get('amount', 0.6)) * 100:.0f}%"
+    if op == "nb_extract":
+        return f"{lab}: " + ("H-alpha (red channel) as black and white" if s.get("mode") == "ha" else
+                             "H-alpha from red, OIII from green + blue (OIII lifted to match)")
+    if op == "nb_palette":
+        return f"{lab}: " + {"foraxx": "Foraxx dynamic palette", "goldblue": "H-alpha gold, OIII blue"}.get(
+            s.get("palette", "foraxx"), s.get("palette", ""))
     if op == "aero":
         a = _aero_args(s)
         f = lambda c: "/".join(f"{v * 255:.0f}" for v in c)

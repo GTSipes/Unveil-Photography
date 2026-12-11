@@ -184,3 +184,10 @@ def run(mode, paths, hotpixel_map=None, do_align=True, balance=True, preview=0, 
         elif imgs[r].shape[:2] != ref.shape[:2]:
             imgs[r] = cv2.resize(imgs[r], (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_AREA)
     return combine(mode, imgs, balance), notes
+
+
+def stack_run(paths, hotpixel_map=None, method="sigma", do_align=True, raw_wb="as-shot", progress=None, stop=None):
+    """Stack night-sky frames (see ir_astro.stack). Returns (float RGB, notes)."""
+    import ir_astro as AS
+    return AS.stack(paths, lambda p: load(p, hotpixel_map, raw_wb)[0], method=method, align=do_align,
+                    progress=progress, stop=stop)

@@ -1297,6 +1297,154 @@ def _():
     assert np.abs(full - whole).max() == 0
 
 
+@check("night sky: stars matched across turned frames, stack removes a satellite trail and noise")
+def _():
+    import ir_astro as AS
+    ref = AS.synthetic_sky(900, 600, seed=4)
+    rs = AS.find_stars(ref)
+    assert len(rs) > 60
+    mov = AS.synthetic_sky(900, 600, seed=4, shift=(37, -21), turn=2.0)
+    M, n = AS.match_stars(rs, AS.find_stars(mov))
+    assert M is not None and n > 40, n
+    # the sky point under reference pixel p shows at mov pixel q; M must take q back to p
+    a = np.radians(2.0)
+    p = np.array([500.0, 260.0])
+    W, H = 900 * 1.6, 600 * 1.6
+    sky = p - [450, 300] + [W / 2, H / 2]
+    q = np.array([np.cos(a) * (sky[0] - W / 2 - 37) + np.sin(a) * (sky[1] - H / 2 + 21) + 450,
+                  -np.sin(a) * (sky[0] - W / 2 - 37) + np.cos(a) * (sky[1] - H / 2 + 21) + 300])
+    back = M[:, :2] @ q + M[:, 2]
+    assert np.abs(back - p).max() < 0.5, (back, p)
+    frames = {f"f{i}": AS.synthetic_sky(900, 600, seed=4, shift=(i * 3.0, -i * 2.0), turn=i * 0.2, trail=(i == 3))
+              for i in range(7)}
+    clean = dict(frames)
+    clean["f3"] = AS.synthetic_sky(900, 600, seed=4, shift=(9.0, -6.0), turn=0.6)
+    out, notes = AS.stack(list(frames), lambda k: C.to_gamma(frames[k]))
+    ref_out, _ = AS.stack(list(clean), lambda k: C.to_gamma(clean[k]))
+    assert notes[0].startswith("Stacked 7 of 7"), notes[0]
+    assert np.abs(C.to_linear(out) - C.to_linear(ref_out)).max() < 0.012, "trail not rejected"
+    hp = lambda x: float(np.std(x[480:580, 40:240, 1] - cv2.GaussianBlur(x[480:580, 40:240, 1], (0, 0), 3)))
+    one, st = frames["f0"], C.to_linear(out)
+    assert hp(one) / hp(st) > 2.0, f"noise only {hp(one) / hp(st):.2f}x lower"
+    return f"turn fit within 0.5 px, noise {hp(one) / hp(st):.1f}x lower"
+
+
+@check("night sky looks: gradient removed, palettes coloured right, bands match the whole photo")
+def _():
+    import copy as _copy
+    import ir_astro as AS
+    img = C.to_gamma(AS.synthetic_sky(1200, 800, seed=9, noise=0.002))
+
+    def run(name, rows=None):
+        pr = next(p for p in C.BUILTIN_PRESETS if p["name"].startswith(name))
+        p = C.merge_params(_copy.deepcopy(pr["params"]))
+        steps = C.build_steps(p, _copy.deepcopy(pr["steps"]))
+        sm = cv2.resize(img, (900, 600), interpolation=cv2.INTER_AREA)
+        ctx = C.measure(steps, sm, 1200, C.mask_context(p, 1200, 800))
+        u = (img * 65535 + 0.5).astype(np.uint16)
+        whole = C.run_steps(C.to_float(u), steps, dict(ctx, scale=1.0, full_width=1200, origin=(0, 0)))
+        if rows:
+            assert np.abs(C.render_full(u, steps, ctx, rows=rows, workers=2) - whole).max() == 0, name
+        return whole
+    nat = run("Night sky - natural colour, smaller", rows=150)
+    L = nat.mean(2)
+    corners = [float(np.median(c)) for c in (L[10:90, 10:90], L[10:90, -90:-10], L[-90:-10, 10:90], L[-90:-10, -90:-10])]
+    assert max(corners) - min(corners) < 0.04, corners
+    before = C.to_gamma(AS.synthetic_sky(1200, 800, seed=9, noise=0.002, nebula=False)).mean(2)
+    assert float(before[10:90, 10:90].mean() - before[-90:-10, 10:90].mean()) > 0.02    # there was a gradient
+    bg = nat[10:90, 10:90].reshape(-1, 3).mean(0)
+    assert bg.max() - bg.min() < 0.03, f"sky not neutral {bg}"
+    hoo = run("Nebula - HOO", rows=200)
+    cy, cx = 400 + int(0.05 * 1280), 600 + int(0.1 * 1920)
+    core = hoo[cy - 5:cy + 5, cx - 5:cx + 5].reshape(-1, 3).mean(0)
+    ring = hoo[cy - 5:cy + 5, cx + 170:cx + 180].reshape(-1, 3).mean(0)
+    assert core[2] > core[0] * 0.8 and ring[0] > ring[2] * 1.5, (core, ring)
+    fx = run("Nebula - Foraxx", rows=200)
+    assert fx[cy - 5:cy + 5, cx + 170:cx + 180].reshape(-1, 3).mean(0)[1] > ring[1], "Foraxx should add gold"
+    ha = run("Nebula - H-alpha")
+    assert np.abs(ha[..., 0] - ha[..., 1]).max() < 1e-3
+    return f"sky corners within {max(corners) - min(corners):.3f}"
+
+
+@check("combine tab: stack night-sky frames and save (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    import ir_astro as AS
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+    d = TMP / "stack"
+    d.mkdir(exist_ok=True)
+    files = []
+    for i in range(4):
+        f = d / f"SKY_{i}.png"
+        fr = AS.synthetic_sky(600, 400, seed=6, shift=(i * 4.0, i * 2.5), turn=i * 0.3, trail=(i == 1))
+        cv2.imwrite(str(f), cv2.cvtColor((C.to_gamma(fr) * 65535 + 0.5).astype(np.uint16), cv2.COLOR_RGB2BGR))
+        files.append(str(f))
+    out = d / "stacked.tif"
+    w = MainWindow()
+    real = QtWidgets.QFileDialog.getSaveFileName
+    try:
+        cb = w.combine
+        cb.stack_list.clear()
+        for f in files:
+            cb.stack_list.addItem(f)
+        QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(out), ""))
+        cb.run_stack()
+        t = time.time()
+        while cb.busy and time.time() - t < 60:
+            app.processEvents()
+            time.sleep(0.02)
+        assert out.is_file(), cb.stack_notes.text()
+        assert "Stacked 4 of 4" in cb.stack_notes.text(), cb.stack_notes.text()
+        img = cv2.imread(str(out), cv2.IMREAD_UNCHANGED)
+        assert img.dtype == np.uint16 and img.shape[:2] == (400, 600)
+    finally:
+        QtWidgets.QFileDialog.getSaveFileName = real
+        w.combine.stack_list.clear()
+        w.combine._remember()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
+@check("NDVI: plants score high, soil low, water below zero; colour scales; bands match")
+def _():
+    import copy as _copy
+    import ir_ndvi as NV
+    lin = np.zeros((300, 400, 3), np.float32)
+    lin[:100] = (0.15, 0.20, 0.38)                # sky
+    lin[100:220, :200] = (0.55, 0.30, 0.06)       # healthy leaves (blue + IR filter: red pixels = NIR)
+    lin[100:220, 200:300] = (0.35, 0.25, 0.12)    # stressed plants
+    lin[100:220, 300:] = (0.24, 0.20, 0.17)       # soil
+    lin[220:] = (0.04, 0.06, 0.09)                # water
+    img = C.to_gamma(lin)
+    v = NV.ndvi(img)
+    leaves, stressed, soil, water = (float(np.median(v[sl])) for sl in (np.s_[100:220, :200], np.s_[100:220, 200:300],
+                                                                        np.s_[100:220, 300:], np.s_[220:]))
+    assert leaves > 0.6 and leaves > stressed > soil > 0 > water, (leaves, stressed, soil, water)
+    # red + IR filter: blue pixels = NIR, red pixels = red + NIR
+    lin2 = np.zeros((50, 50, 3), np.float32)
+    lin2[..., 2], lin2[..., 0] = 0.5, 0.56        # NIR 0.5, red 0.06
+    assert NV.ndvi(C.to_gamma(lin2), "red").mean() > 0.7
+    pr = next(p for p in C.BUILTIN_PRESETS if p["name"].startswith("NDVI plant health - brown"))
+    steps = C.build_steps(C.merge_params(_copy.deepcopy(pr["params"])), _copy.deepcopy(pr["steps"]))
+    ctx = C.measure(steps, img, 400)
+    out = C.run_steps(img, steps, dict(ctx, scale=1.0, full_width=400, origin=(0, 0)))
+    g = out[100:220, :200].reshape(-1, 3).mean(0)
+    s_ = out[100:220, 300:].reshape(-1, 3).mean(0)
+    assert g[1] > g[0] and g[1] > g[2], f"healthy leaves should be green {g}"
+    assert s_[0] > s_[2], f"soil should be brown {s_}"
+    u = (img * 65535 + 0.5).astype(np.uint16)
+    assert np.abs(C.render_full(u, steps, ctx, rows=70, workers=2) -
+                  C.run_steps(C.to_float(u), steps, dict(ctx, scale=1.0, full_width=400, origin=(0, 0)))).max() == 0
+    leg = NV.legend("fastie", -0.2, 0.9)
+    assert leg.shape == (60, 600, 3)
+    return f"leaves {leaves:+.2f}, stressed {stressed:+.2f}, soil {soil:+.2f}, water {water:+.2f}"
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"
