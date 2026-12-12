@@ -150,7 +150,7 @@ def build_args(s, mode="fix", set_global=True):
             "--layout", LAYOUT_CHOICES.get(s.get("layout"), "folders"),
             "--bright", f"{2 ** float(s['bright_stops']):.4f}",
             "--nr", str(nr), "--nr-chroma", str(nrc),
-            "--workers", str(int(s["workers"])), "--cpu-cores", str(int(s.get("cpu_cores") or 0))]
+            "--workers", "0", "--cpu-cores", "0"]           # automatic: cores and free memory decide
     if s["recursive"]:
         argv.append("--recursive")
     if s["detect_each"]:

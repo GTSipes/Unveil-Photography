@@ -902,7 +902,7 @@ class LibraryTab(QtWidgets.QWidget):
             return
         o = d.options()
         core.save_state({"batch_develop": {k: o[k] for k in ("mode", "fmt", "copy_wb", "tag_wb", "skip", "quality",
-                                                             "size", "workers")}})
+                                                             "size")}})
         ext = BT.SAVE_FORMATS[o["fmt"]]
         todo, left = BT.plan(sel, current, o["mode"], o["copy_wb"], o["tag_wb"], o["out_dir"], ext, o["skip"],
                              BT.SIZES.get(o["size"], 0))
@@ -1135,12 +1135,7 @@ class BatchDialog(QtWidgets.QDialog):
         self.size.addItems(list(BT.SIZES))
         self.size.setCurrentText(st.get("size", "Full size"))
         form.addRow("Size", self.size)
-        self.workers = QtWidgets.QSpinBox()
-        self.workers.setRange(1, 4)
-        self.workers.setValue(int(st.get("workers", 2 if dt_used else 1)))
-        self.workers.setToolTip("Photos developed at the same time. 2 helps most with Darktable RAWs (it is a "
-                                "separate program); each extra one needs about 1.5 GB of memory for 12 MP photos.")
-        form.addRow("Photos at a time", self.workers)
+        self.dt_used = dt_used
         out = core.load_settings().get("output")
         self.out = QtWidgets.QLineEdit(str(Path(out) / "Color") if out else "")
         browse = button("Browse...", self._browse)
@@ -1170,4 +1165,7 @@ class BatchDialog(QtWidgets.QDialog):
         return {"mode": next(k for k, r in self.mode.items() if r.isChecked()), "fmt": self.fmt.currentText(),
                 "out_dir": self.out.text().strip(), "copy_wb": self.copy_wb.isChecked(),
                 "tag_wb": self.tag_wb.isChecked(), "skip": self.skip.isChecked(), "quality": self.quality.value(),
-                "size": self.size.currentText(), "workers": self.workers.value()}
+                "size": self.size.currentText(),
+                # Darktable is a separate program: two at once keep the cores busy; Unveil's own
+                # engine already uses every core for one photo
+                "workers": 2 if self.dt_used else 1}

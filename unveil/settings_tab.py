@@ -39,6 +39,15 @@ def apply_ffmpeg():
     return p
 
 
+def apply_gpu():
+    """Turn the graphics card on or off as the user chose (off unless chosen)."""
+    try:
+        import ir_gpu
+        ir_gpu.set_enabled(bool(core.load_state().get("use_gpu", False)))
+    except Exception:
+        pass
+
+
 def find_tool(key):
     """The saved path of an outside program, or a guess from the usual places."""
     saved = core.load_state().get("tools", {}).get(key)
@@ -101,6 +110,24 @@ class SettingsTab(QtWidgets.QWidget):
                    "after installing."))
         lay.addWidget(s)
         QtCore.QTimer.singleShot(1500, self._check_tools)
+
+        s = Section("Speed", key="settings:speed")
+        import ir_gpu
+        ok, what = ir_gpu.available()
+        self.gpu_chk = QtWidgets.QCheckBox("Use the graphics card where it's quicker")
+        self.gpu_chk.setChecked(bool(core.load_state().get("use_gpu", False)) and ok)
+        self.gpu_chk.setEnabled(ok)
+        self.gpu_chk.toggled.connect(self._gpu_toggled)
+        s.row(self.gpu_chk, None)
+        self.gpu_lbl = hint((f"Graphics card: {what}." if ok else f"Not available here: {what}.") +
+                            " Used for the step it does faster than the processor: the edge-aware "
+                            "smoothing behind Develop's detail and mask tools. Everything else, noise "
+                            "reduction included, stays on the processor, which measured as fast or faster "
+                            "for it. If the card or its driver ever fails, Unveil goes back to the "
+                            "processor and notes it in the log. Results can differ from the processor's by "
+                            "a hair.")
+        s.row(self.gpu_lbl)
+        lay.addWidget(s)
 
         s = Section("Data", key="settings:data")
         d = core.data_dir()
@@ -241,6 +268,11 @@ class SettingsTab(QtWidgets.QWidget):
             return
         self.gimp_lbl.setText("installed")
         self.status.emit(f"GIMP plugin installed in {f.parent} - restart GIMP to see File > Send back to Unveil.")
+
+    def _gpu_toggled(self, on):
+        core.save_state({"use_gpu": bool(on)})
+        apply_gpu()
+        core.alog(f"Graphics card {'on' if on else 'off'}")
 
     def _save(self):
         tools = dict(core.load_state().get("tools", {}))

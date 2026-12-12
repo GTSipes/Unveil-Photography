@@ -601,7 +601,7 @@ def _mad_sigma(a):
     return 1.4826 * float(np.median(np.abs(a))) + 1e-6
 
 
-THREADS = [0]          # threads one photo may use (0 = every core); the Clean tab's "CPU cores" sets it
+THREADS = [0]          # threads one photo may use (0 = every core); set per cleaning process
 
 
 def cpu_threads():

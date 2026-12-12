@@ -108,8 +108,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.review = ReviewTab(self)
         self.develop = DevelopTab(self)
         self.combine = CombineTab(self)
-        from .settings_tab import apply_ffmpeg
+        from .settings_tab import apply_ffmpeg, apply_gpu
         apply_ffmpeg()                      # before any video is opened or cleaned
+        apply_gpu()
         self.settings_tab = SettingsTab(self)
         for w, name in ((self.library, "Library"), (self.clean, "Clean"), (self.review, "Review"),
                         (self.develop, "Develop"), (self.combine, "Combine"), (self.settings_tab, "Settings")):

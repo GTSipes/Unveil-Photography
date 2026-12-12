@@ -49,6 +49,13 @@ def luma(img):
 
 def box_mean(x, r):
     k = 2 * int(r) + 1
+    try:
+        import ir_gpu                               # the graphics card, if the user turned it on
+        out = ir_gpu.box_mean(x, k, cv2.BORDER_REFLECT)
+        if out is not None:
+            return out
+    except ImportError:
+        pass
     return cv2.boxFilter(x, -1, (k, k), borderType=cv2.BORDER_REFLECT)
 
 
@@ -93,6 +100,13 @@ def guided_filter(guide, src, r, eps, exact=False):
     s = 1 if exact else guided_step(r)
     if s == 1:
         r = max(1, int(round(r)))
+        try:
+            import ir_gpu                           # the graphics card, if the user turned it on
+            outs = ir_gpu.guided_exact(guide, srcs, r, eps)
+            if outs is not None:
+                return outs if many else outs[0]
+        except ImportError:
+            pass
         mi = box_mean(guide, r)
         var = box_mean(guide * guide, r) - mi * mi
         outs = []

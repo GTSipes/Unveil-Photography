@@ -2006,6 +2006,76 @@ def _():
     return f"same result on 1, 2, 3 and 8 cores ({(time.time() - t) / 3:.2f}s each)"
 
 
+@check("graphics card: the guided filter matches the processor; the card is used only when asked")
+def _():
+    import ir_gpu
+    import ir_retouch as R
+    keep = dict(ir_gpu._STATE)
+    rng = np.random.default_rng(6)
+    g = cv2.GaussianBlur(rng.random((2000, 1500)).astype(np.float32), (0, 0), 2)
+    p = rng.random((2000, 1500)).astype(np.float32)
+    x = rng.random((1300, 1000, 3)).astype(np.float32)
+    try:
+        ir_gpu.set_enabled(False)
+        t = time.time()
+        cpu = R.guided_filter(g, [g, p], 8, 1e-3)
+        t_cpu = time.time() - t
+        box_cpu = R.box_mean(x, 15)
+        ok, what = ir_gpu.available()
+        if not ok:                                   # check the logic anyway, OpenCV's own fallback
+            ir_gpu._STATE.update(ok=True, name="(no card: OpenCV fallback)")
+            what = ir_gpu._STATE["name"]
+        ir_gpu.set_enabled(True)
+        R.guided_filter(g, [g, p], 8, 1e-3)          # first use compiles the card's programs
+        t = time.time()
+        gpu = R.guided_filter(g, [g, p], 8, 1e-3)
+        t_gpu = time.time() - t
+        assert ir_gpu.enabled(), "the card gave up: " + ir_gpu._STATE["error"]
+        d = max(float(np.abs(a - b).max()) for a, b in zip(cpu, gpu))
+        assert d < 1e-3, d
+        assert np.abs(R.box_mean(x, 15) - box_cpu).max() < 1e-4
+        nr = np.clip(rng.normal(30000, 900, (600, 800, 3)), 0, 65535).astype(np.uint16)
+        a1 = H.denoise(nr, 1, 1)
+        ir_gpu.set_enabled(False)
+        assert np.array_equal(a1, H.denoise(nr, 1, 1)), "noise reduction should stay on the processor"
+        return f"{what}: guided filter {t_cpu:.2f}s CPU, {t_gpu:.2f}s with the card, max difference {d:.1e}"
+    finally:
+        ir_gpu._STATE.clear()
+        ir_gpu._STATE.update(keep)
+
+
+@check("settings tab: graphics card choice is saved and applied (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    import ir_gpu
+    from unveil import core
+    from unveil.app import MainWindow
+    keep = dict(ir_gpu._STATE)
+    before = core.load_state().get("use_gpu", False)
+    w = MainWindow()
+    try:
+        st = w.settings_tab
+        assert not hasattr(w.clean, "cores") and not hasattr(w.clean, "workers"), "core settings still shown"
+        if not st.gpu_chk.isEnabled():
+            return "no graphics card here: the option is greyed out"
+        st.gpu_chk.setChecked(True)
+        assert core.load_state().get("use_gpu") is True and ir_gpu._STATE["on"]
+        st.gpu_chk.setChecked(False)
+        assert core.load_state().get("use_gpu") is False and not ir_gpu.enabled()
+        return "saved and applied both ways"
+    finally:
+        core.save_state({"use_gpu": before})
+        ir_gpu._STATE.clear()
+        ir_gpu._STATE.update(keep)
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+
+
 @check("crash recorder: harmless Windows notices switch it off, real crashes are kept")
 def _():
     import faulthandler
