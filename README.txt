@@ -1,4 +1,4 @@
-Unveil 1.5.3 - clean, review, develop and colour infrared photos and videos
+Unveil 1.5.4 - clean, review, develop and colour infrared photos and videos
 =========================================================================
 Made for a full-spectrum Nikon D90 (also handles other cameras' RAW, JPEG,
 TIFF and video files).
@@ -17,6 +17,12 @@ Setting up on a computer (Windows 10/11)
 
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
+
+New in 1.5.4
+  - Blur-check results from before faces were looked for on the upright photo
+    are brought up to date quietly after Unveil starts: landscape photos just
+    get a mark, portrait RAWs have their faces measured again.
+  - Linux package brought up to date (its installer also copied too few files).
 
 New in 1.5.3
   - Settings > Speed > "Use the graphics card where it's quicker": the

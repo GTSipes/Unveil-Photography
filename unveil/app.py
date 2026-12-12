@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -125,6 +126,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.library.sendToGimp.connect(self.send_to_gimp)
         if hasattr(self.review, "sendToGimp"):
             self.review.sendToGimp.connect(self.send_to_gimp)
+
+        # older blur-check results: mark them / measure portrait photos' faces upright, quietly
+        self._upgrade_stop = threading.Event()
+        QtCore.QTimer.singleShot(8000, self._upgrade_focus)
 
         # GIMP round trip: heartbeat so the plugin knows we're running; inbox for returned photos
         from . import gimp as G
@@ -327,6 +332,21 @@ class MainWindow(QtWidgets.QMainWindow):
             core.alog("Closing now that the work in progress has finished")
             self.close()
 
+    def _upgrade_focus(self):
+        """Background pass over blur-check results made before faces were measured on
+        the upright photo (see FocusService.upgrade_orientation)."""
+        def work():
+            try:
+                svc = core.focus_service()
+                m, r, gone = svc.upgrade_orientation(cancel=self._upgrade_stop)
+                if m or r:
+                    core.alog(f"Blur check results brought up to date: {m} marked, "
+                              f"{r} portrait photo{'s' if r != 1 else ''} had faces measured again upright"
+                              + (f", {gone} no longer on disk" if gone else ""))
+            except Exception as e:
+                core.alog(f"Blur check results: update skipped ({e})", "warning", exc=True)
+        threading.Thread(target=work, daemon=True, name="focus-upgrade").start()
+
     def closeEvent(self, e):
         if not getattr(self, "_close_confirmed", False):
             tasks = self.busy_tasks()
@@ -354,6 +374,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.library.batch_stop.set()
                 if self.develop._video_stop is not None:
                     self.develop._video_stop.set()
+        self._upgrade_stop.set()                  # the quiet blur-check update picks up next time
         core.save_state({"geometry": bytes(self.saveGeometry().toBase64()).decode()})
         self.develop.close()
         from . import gimp as G

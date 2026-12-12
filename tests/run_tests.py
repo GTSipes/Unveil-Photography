@@ -2104,6 +2104,47 @@ def _():
     return "spam stopped, a real crash record left alone"
 
 
+@check("blur check: old results get the upright-face mark; portrait raws are measured again")
+def _():
+    import ir_focus as F
+    d = TMP / "upright"
+    d.mkdir(exist_ok=True)
+    land = d / "DSC_2001.JPG"
+    cv2.imwrite(str(land), cv2.cvtColor(scene(600, 400, 21), cv2.COLOR_RGB2BGR))
+    ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(scene(600, 400, 22), cv2.COLOR_RGB2BGR))
+    port = d / "DSC_2002.NEF"                       # a raw file whose rotation tag says "turned"
+    port.write_bytes(_tiff_blob([(0x010F, "ascii", "NIKON CORPORATION"), (0x0110, "ascii", "NIKON D90"),
+                                 (0x0112, "short", 6)]) + jpg.tobytes())
+    flat = d / "DSC_2003.NEF"
+    flat.write_bytes(_tiff_blob([(0x010F, "ascii", "NIKON CORPORATION"), (0x0110, "ascii", "NIKON D90"),
+                                 (0x0112, "short", 1)]) + jpg.tobytes())
+    assert F.display_orientation(port) == 6 and F.display_orientation(flat) == 1
+    svc = F.FocusService(d / "data")
+    gone = d / "DSC_2004.JPG"
+    for f in (land, port, flat, gone):
+        svc.store.data[svc.store.key(f)] = {"src": str(f), "score": 50.0, "faces": [], "extras_version": 1,
+                                            "face_model": "yunet", "camera": "NIKON D90", "name": f.name}
+    calls = []
+    real = F.extras
+    F.extras = lambda f, g: (calls.append(Path(f).name), real(f, g))[1]
+    try:
+        m, r, missing = svc.upgrade_orientation()
+    finally:
+        F.extras = real
+    has_faces = bool(F.face_detector()[1])
+    assert missing == 1 and m + r == 3, (m, r, missing)
+    if has_faces:
+        assert calls == ["DSC_2002.NEF"] and r == 1, calls
+    for f in (land, port, flat):
+        assert svc.store.get(f).get("faces_upright"), f.name
+    assert not svc.store.get(gone).get("faces_upright")
+    again = svc.upgrade_orientation()                # nothing left to do the second time
+    assert again[:2] == (0, 0), again
+    saved = json.loads((d / "data" / "focus" / "results.json").read_text())
+    assert sum(1 for v in saved.values() if v.get("faces_upright")) == 3
+    return f"{m} marked, {r} portrait raw measured again, {missing} missing left alone"
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

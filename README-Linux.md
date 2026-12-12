@@ -24,7 +24,7 @@ back - the same program as on Windows.
    | Program, hot-pixel map, action packs, Python packages | `~/.local/share/unveil` |
    | Settings, queue, saved looks, blur models, thumbnails, logs | `~/.config/ir-hotpixel-cleaner` |
    | Menu entry | `~/.local/share/applications/unveil.desktop` |
-   | Commands | `unveil` (the program), `ir-hotpixel-fix` (command line) |
+   | Commands | `unveil` (the program), `ir-hotpixel-fix` (command line), `unveil-self-test` |
 
 3. Start **Unveil** from the applications menu, or run `unveil` (you can pass photos
    or a folder: `unveil ~/Pictures/IR/DSC_0228.NEF`).
@@ -51,6 +51,11 @@ if it differs. `bash uninstall.sh` removes Unveil (`--all` also removes settings
   `~/.config/GIMP/<version>/plug-ins/unveil_return/`. GIMP 3 needs its Python support
   (`gimp-python` is part of Fedora's `gimp` package).
 - **Memory cards** are looked for under `/run/media/<you>/` (where Fedora mounts them).
+- **Self-test**: run `unveil-self-test` (or Settings > Run self-test) after installing;
+  about a minute, made-up test pictures only.
+- **Graphics card** (Settings > Speed, optional): needs an OpenCL driver. On Fedora:
+  `sudo dnf install mesa-libOpenCL` (AMD/Intel, "rusticl") or the NVIDIA driver from
+  RPM Fusion. Without one the option is greyed out and everything runs on the processor.
 
 ## Command line
 
@@ -64,8 +69,8 @@ ir-hotpixel-fix --help
 ## Self-test
 
 ```
-~/.local/share/unveil/venv/bin/python tests/run_tests.py            # from this folder
-~/.local/share/unveil/venv/bin/python tests/run_tests.py --raw ~/Pictures/D90/DSC_0001.NEF
+unveil-self-test
+unveil-self-test --raw ~/Pictures/D90/DSC_0001.NEF
 ```
 
 Checks the engines and Unveil's logic on made-up images in a temporary folder (your photos

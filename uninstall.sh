@@ -8,7 +8,7 @@ DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 APP="$DATA/unveil"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/ir-hotpixel-cleaner"
 
-rm -f "$HOME/.local/bin/unveil" "$DATA/applications/unveil.desktop" "$DATA/icons/hicolor/256x256/apps/unveil.png"
+rm -f "$HOME/.local/bin/unveil" "$HOME/.local/bin/unveil-self-test" "$DATA/applications/unveil.desktop" "$DATA/icons/hicolor/256x256/apps/unveil.png"
 # ir-hotpixel-fix is shared with the old IR Hotpixel Cleaner: only remove ours
 if [[ -f "$HOME/.local/bin/ir-hotpixel-fix" ]] && grep -q "$APP" "$HOME/.local/bin/ir-hotpixel-fix"; then
     rm -f "$HOME/.local/bin/ir-hotpixel-fix"

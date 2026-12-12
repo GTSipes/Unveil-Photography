@@ -1372,6 +1372,48 @@ class FocusService:
                 self._save_timer = None
             self.store.save()
 
+    def upgrade_orientation(self, cancel=None, progress=None):
+        """Photos checked before faces were looked for on the upright picture (Dec 3,
+        2026) have no 'faces_upright' mark. Most of them are landscape and were measured
+        right anyway: they just get the mark. Portrait photos (a raw file's rotation
+        tag says turned) get their faces measured again, upright. Photos no longer on
+        disk are left as they are. Returns (marked, remeasured, missing)."""
+        with self.lock:
+            todo = [(k, r.get("src")) for k, r in self.store.data.items() if not r.get("faces_upright")]
+        marked = remeasured = missing = 0
+        has_faces = bool(face_detector()[1])
+        for i, (key, src) in enumerate(todo, 1):
+            if cancel is not None and cancel.is_set():
+                break
+            try:
+                f = Path(src or "")
+                if not src or not f.is_file():
+                    missing += 1
+                    continue
+                if display_orientation(f) != 1 and has_faces:
+                    ex = extras(f, load_grey(f))
+                    with self.lock:
+                        rec = self.store.data.get(key)
+                        if rec is not None:
+                            rec.update(ex)
+                    remeasured += 1
+                else:
+                    with self.lock:
+                        rec = self.store.data.get(key)
+                        if rec is not None:
+                            rec["faces_upright"] = True
+                    marked += 1
+            except Exception:
+                missing += 1
+            if progress:
+                progress(i, len(todo))
+        if marked or remeasured:
+            with self.lock:
+                if remeasured:
+                    self.regroup()
+                self.store.save()
+        return marked, remeasured, missing
+
     def scan(self, files, out_dir=None, cancel=None, progress=None, force=False):
         """Check each photo (re-using earlier results for unchanged files) and
         note its cleaned copies in `out_dir`. Returns the records."""

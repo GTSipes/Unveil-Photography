@@ -25,8 +25,8 @@ warn() { printf '\033[1;31m!! %s\033[0m\n' "$*"; }
 command -v "$PY" >/dev/null || { warn "$PY not found. Install Python 3 first (sudo dnf install python3)."; exit 1; }
 "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
     || { warn "Unveil needs Python 3.9 or newer."; exit 1; }
-for f in Unveil.pyw ir_hotpixel_fix.py ir_color.py ir_focus.py hotpixels_D90.npz icon.png \
-         unveil/app.py unveil/core.py unveil/cleaner_logic.py; do
+for f in Unveil.pyw ir_hotpixel_fix.py ir_color.py ir_focus.py ir_retouch.py ir_tone.py ir_tiff.py \
+         hotpixels_D90.npz icon.png unveil/app.py unveil/core.py unveil/cleaner_logic.py; do
     [[ -f "$SRC/$f" ]] || { warn "Missing $f next to install.sh - copy the whole folder."; exit 1; }
 done
 
@@ -69,8 +69,8 @@ fi
 rm -rf "$APP/unveil"                  # replace the package wholesale (no stale modules)
 cp -rf "$SRC/unveil" "$APP/"
 find "$APP/unveil" -name '__pycache__' -prune -exec rm -rf {} +
-cp -f "$SRC/Unveil.pyw" "$SRC/ir_hotpixel_fix.py" "$SRC/ir_color.py" "$SRC/ir_focus.py" \
-      "$SRC/hotpixels_D90.npz" "$SRC/icon.png" "$APP/"
+rm -f "$APP"/ir_*.py                  # engines: all of them (old ones that were renamed don't linger)
+cp -f "$SRC/Unveil.pyw" "$SRC"/ir_*.py "$SRC/hotpixels_D90.npz" "$SRC/icon.png" "$APP/"
 [[ -f "$SRC/README-Linux.md" ]] && cp -f "$SRC/README-Linux.md" "$APP/"
 mkdir -p "$APP/Models"                # optional face model files go here (kept on reinstall)
 [[ -f "$SRC/Models/README.txt" ]] && cp -f "$SRC/Models/README.txt" "$APP/Models/"
@@ -118,7 +118,12 @@ cat > "$BIN/ir-hotpixel-fix" <<EOF
 # command-line cleaner, e.g.:  ir-hotpixel-fix fix ~/Pictures/D90 --out ~/Pictures/D90-clean --map "$APP/hotpixels_D90.npz"
 exec "$VPY" "$APP/ir_hotpixel_fix.py" "\$@"
 EOF
-chmod +x "$BIN/unveil" "$BIN/ir-hotpixel-fix"
+cat > "$BIN/unveil-self-test" <<EOF
+#!/usr/bin/env bash
+# checks that Unveil works on this computer (about a minute; your photos and settings aren't touched)
+exec "$VPY" "$APP/tests/run_tests.py" "\$@"
+EOF
+chmod +x "$BIN/unveil" "$BIN/ir-hotpixel-fix" "$BIN/unveil-self-test"
 cat > "$DESK/unveil.desktop" <<EOF
 [Desktop Entry]
 Type=Application
