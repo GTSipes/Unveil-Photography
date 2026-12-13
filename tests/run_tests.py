@@ -2145,6 +2145,58 @@ def _():
     return f"{m} marked, {r} portrait raw measured again, {missing} missing left alone"
 
 
+@check("blur check: high-ISO grain isn't mistaken for detail; old grainy results re-checked")
+def _():
+    import ir_focus as F
+    g = cv2.cvtColor(scene(1000, 664, 31), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255
+    rng = np.random.default_rng(3)
+    sharp = F.analyse(g)
+    soft = F.analyse(cv2.GaussianBlur(g, (0, 0), 4))
+    grainy_soft = F.analyse(np.clip(cv2.GaussianBlur(g, (0, 0), 4) + rng.normal(0, 0.012, g.shape)
+                                    .astype(np.float32), 0, 1))
+    grainy_sharp = F.analyse(np.clip(g + rng.normal(0, 0.012, g.shape).astype(np.float32), 0, 1))
+    assert sharp["noise_aware"] and grainy_soft["noise"] > 2 * soft["noise"]
+    assert grainy_soft["score"] <= soft["score"] + 15, (grainy_soft["score"], soft["score"])
+    assert grainy_sharp["score"] >= sharp["score"] - 15, (grainy_sharp["score"], sharp["score"])
+    d = TMP / "grain"
+    d.mkdir(exist_ok=True)
+    hi, lo, gone = d / "DSC_3001.JPG", d / "DSC_3002.JPG", d / "DSC_3003.JPG"
+    for f in (hi, lo):
+        cv2.imwrite(str(f), (g * 255).astype(np.uint8))
+    svc = F.FocusService(d / "data")
+    for f, iso in ((hi, 6400), (lo, 200), (gone, 3200)):
+        svc.store.data[svc.store.key(f)] = {"src": str(f), "score": 99.0, "iso": iso, "decision": "keep",
+                                            "camera": "NIKON D90", "name": f.name}
+    m, r, missing = svc.upgrade_noise()
+    assert (m, r, missing) == (1, 1, 1), (m, r, missing)
+    assert svc.store.get(hi)["noise_aware"] and svc.store.get(hi)["decision"] == "keep"
+    assert svc.store.get(lo)["score"] == 99.0 and svc.store.get(lo)["noise_aware"]
+    assert svc.upgrade_noise()[:2] == (0, 0)
+    return (f"blurred: {soft['score']:.0f} clean, {grainy_soft['score']:.0f} with grain; "
+            f"sharp: {sharp['score']:.0f} clean, {grainy_sharp['score']:.0f} with grain")
+
+
+@check("develop: every built-in look gives the same picture worked in bands (preview on several cores)")
+def _():
+    import ir_color as C
+    w, h = 1200, 1100                    # tall enough for 4 bands of 256+ rows
+    src = C.to_float(scene(w, h, 41))
+    small = cv2.resize(src, (600, 550), interpolation=cv2.INTER_AREA)
+    worst, name = 0.0, ""
+    for pr in C.BUILTIN_PRESETS:
+        p = C.merge_params(pr.get("params") or {})
+        steps = C.build_steps(p, pr.get("steps") or [], 1.0)
+        ctx = C.measure(steps, small, w, C.mask_context(p, w, h, None))
+        c = dict(ctx, scale=1.0, full_width=w, origin=(0, 0))
+        a = C.run_steps(src.copy(), steps, dict(c))
+        b = C.run_steps_banded(src.copy(), steps, dict(c), workers=4)
+        d = float(np.abs(a - b).max())
+        if d > worst:
+            worst, name = d, pr["name"]
+    assert worst < 2e-3, (name, worst)
+    return f"{len(C.BUILTIN_PRESETS)} looks, largest difference {worst:.1e} ({name[:40]})"
+
+
 @check("hot-pixel engine: fingerprint and cleaning history")
 def _():
     f = TMP / "fp.NEF"

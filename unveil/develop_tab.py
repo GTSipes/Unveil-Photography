@@ -3089,8 +3089,9 @@ class DevelopTab(QtWidgets.QWidget):
     @staticmethod
     def _run_range(out, steps, ctx, lo, hi):
         """C.run_steps for steps[lo:hi], keeping the steps' real positions (automatic
-        steps look up their measured values by position)."""
-        return C.run_steps(out, steps, ctx, lo, hi)
+        steps look up their measured values by position); big views in bands on
+        several cores."""
+        return C.run_steps_banded(out, steps, ctx, lo, hi)
 
     @staticmethod
     def _snap(steps, ctx, d):

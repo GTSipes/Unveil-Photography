@@ -18,6 +18,18 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.5.5
+  - Develop is quicker: the preview is worked out on several cores at once (in
+    bands, as saving already was), and the per-pixel colour steps behind many
+    looks (tone tables, curves, Selective Color, Black & White, Color Balance,
+    the Aerochrome film map, Color/Luminosity blends) were rewritten with
+    OpenCV. Same pictures as before (differences are rounding-level).
+  - Fixed: looks with Hue/Saturation colour ranges could show a thin line every
+    few hundred rows in saved photos (where the photo was split into bands).
+  - Blur check: strong high-ISO grain no longer counts as fine detail, so a soft
+    but grainy photo isn't called sharp. Older results for ISO 1600+ photos are
+    re-checked quietly after Unveil starts (Keep/Delete choices are kept).
+
 New in 1.5.4
   - Blur-check results from before faces were looked for on the upright photo
     are brought up to date quietly after Unveil starts: landscape photos just

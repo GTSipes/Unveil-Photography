@@ -221,8 +221,32 @@ def _clip_color(c):
     return c
 
 
+_LUM_ROW = np.array([[0.3, 0.59, 0.11]], np.float32)
+
+
 def _set_lum(c, l):
-    return _clip_color(c + (l - _lum(c))[..., None])
+    """Give colours c the luminosity l (the "Color" / "Luminosity" blend modes), worked
+    one channel at a time with OpenCV; colours pushed out of range are brought back
+    towards their luminosity (as _clip_color), only where that's needed."""
+    if np.asarray(c).ndim != 3 or c.shape[0] * c.shape[1] < 64:
+        return _set_lum_np(c, l)
+    c = np.ascontiguousarray(c, np.float32)
+    l = np.ascontiguousarray(l, np.float32)
+    d = cv2.subtract(l, cv2.transform(c, _LUM_ROW))
+    ch = [cv2.add(x, d) for x in cv2.split(c)]
+    n = cv2.min(cv2.min(ch[0], ch[1]), ch[2])
+    x = cv2.max(cv2.max(ch[0], ch[1]), ch[2])
+    lo, hi = n < 0, x > 1
+    any_lo, any_hi = bool(lo.any()), bool(hi.any())
+    if any_lo or any_hi:
+        # luminosity is unchanged by adding d to every channel: it is l itself
+        if any_lo:
+            k = cv2.divide(l, np.maximum(cv2.subtract(l, n), 1e-6))
+            ch = [np.where(lo, cv2.add(l, cv2.multiply(cv2.subtract(v, l), k)), v) for v in ch]
+        if any_hi:
+            k = cv2.divide(cv2.subtract(1.0, l), np.maximum(cv2.subtract(x, l), 1e-6))
+            ch = [np.where(hi, cv2.add(l, cv2.multiply(cv2.subtract(v, l), k)), v) for v in ch]
+    return cv2.merge([np.ascontiguousarray(v, np.float32) for v in ch])
 
 
 def _sat(c):
@@ -344,6 +368,7 @@ def _light(L, l):
     return np.clip(np.where(l < 0, L * (1 + l), L + (1 - L) * l), 0, 1)
 
 
+
 def op_levels(img, chans):
     """chans: {"rgb"|"r"|"g"|"b": (in_black, in_white, gamma, out_black, out_white)}, 0..255."""
     out = img
@@ -396,18 +421,33 @@ def _spline_lut(points, n=1024):
 
 
 def op_curves(img, chans):
-    """chans: {"rgb"|"r"|"g"|"b": [(x, y), ...]} with 0..255 points."""
-    out = img.copy()
+    """chans: {"rgb"|"r"|"g"|"b": [(x, y), ...]} with 0..255 points. The channel
+    curves, then the RGB curve, are composed into one table per channel (as before:
+    1024 steps, each value rounded to its nearest step)."""
     n = 1024
+    pos = np.arange(n)
+    comp = [pos.copy(), pos.copy(), pos.copy()]            # table index after each curve, per channel
+    vals = [None, None, None]
     for c in [c for c in ("r", "g", "b") if c in chans] + (["rgb"] if "rgb" in chans else []):
         lut = _spline_lut(chans[c], n)
-        idx = lambda x: np.clip(x * (n - 1) + 0.5, 0, n - 1).astype(np.int32)
-        if c == "rgb":
-            out = lut[idx(out)]
-        else:
-            i = {"r": 0, "g": 1, "b": 2}[c]
-            out[..., i] = lut[idx(out[..., i])]
-    return _clip(out.astype(np.float32))
+        for i in ((0, 1, 2) if c == "rgb" else ({"r": 0, "g": 1, "b": 2}[c],)):
+            v = lut[comp[i]] if vals[i] is None else lut[np.clip(vals[i] * (n - 1) + 0.5, 0, n - 1).astype(np.int32)]
+            vals[i] = v
+    tab = np.stack([pos / (n - 1) if v is None else v for v in vals]).astype(np.float32)
+    # nearest-step lookup, as the table was always read: a 1024-entry table read by
+    # x * 1023 + 0.5 rounded down; remap's nearest rounds the same way
+    img = np.ascontiguousarray(img, np.float32)
+    h, w = img.shape[:2]
+    if h * w < 64:
+        idx = np.clip(img * (n - 1) + 0.5, 0, n - 1).astype(np.int32)
+        out = np.stack([tab[c][idx[..., c]] if vals[c] is not None else img[..., c] for c in range(3)], -1)
+        return _clip(out.astype(np.float32))
+    mx = cv2.multiply(img.reshape(h, w * 3), float(n - 1))
+    out = cv2.remap(tab, mx, _row_map(h, w), cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE).reshape(h, w, 3)
+    for i, v in enumerate(vals):
+        if v is None:                                      # a channel with no curve is left as it was
+            out[..., i] = img[..., i]
+    return _clip(out)
 
 
 def op_brightness_contrast(img, brightness=0, contrast=0):
@@ -458,54 +498,84 @@ def op_desaturate(img):
 def op_vibrance(img, vibrance=0, saturation=0):
     if not vibrance and not saturation:
         return img
-    r, g, b = cv2.split(np.ascontiguousarray(img, np.float32))
-    y = r * 0.299 + g * 0.587 + b * 0.114
-    sat = cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)
-    f = 1 + saturation / 100 + vibrance / 100 * (1 - np.clip(sat * 1.5, 0, 1))
-    yk = y * (1 - f)
-    return _clip(cv2.merge([r * f + yk, g * f + yk, b * f + yk]))
+    if img.shape[0] * img.shape[1] < 64:
+        return _vibrance_np(img, vibrance, saturation)
+    img = np.ascontiguousarray(img, np.float32)
+    r, g, b = cv2.split(img)
+    y = cv2.transform(img, _LUMA_ROW)
+    sat = cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
+    f = cv2.add(cv2.multiply(cv2.subtract(1.0, np.clip(cv2.multiply(sat, 1.5), 0, 1)), vibrance / 100),
+                1 + saturation / 100)
+    yk = cv2.multiply(y, cv2.subtract(1.0, f))
+    return _clip(cv2.merge([cv2.add(cv2.multiply(ch, f), yk) for ch in (r, g, b)]))
 
 
 def op_color_balance(img, shadows=(0, 0, 0), midtones=(0, 0, 0), highlights=(0, 0, 0), preserve=True):
-    """Color Balance: per tone (cyan-red, magenta-green, yellow-blue), -100..100."""
-    L = luma(img)
-    ws = np.clip(1 - L / 0.5, 0, 1) ** 1.2
-    wh = np.clip((L - 0.5) / 0.5, 0, 1) ** 1.2
+    """Color Balance: per tone (cyan-red, magenta-green, yellow-blue), -100..100.
+    The shift depends only on each pixel's luma, so it is one 3-colour lookup."""
+    if img.shape[0] * img.shape[1] < 64:
+        return _color_balance_np(img, shadows, midtones, highlights, preserve)
+    img = np.ascontiguousarray(img, np.float32)
+    L = cv2.transform(img, _LUMA_ROW)
+    x = np.linspace(0, 1, 4096, dtype=np.float32)
+    ws = np.clip(1 - x / 0.5, 0, 1) ** 1.2
+    wh = np.clip((x - 0.5) / 0.5, 0, 1) ** 1.2
     wm = np.clip(1 - ws - wh, 0, 1)
-    d = (ws[..., None] * np.array(shadows, np.float32) + wm[..., None] * np.array(midtones, np.float32) +
-         wh[..., None] * np.array(highlights, np.float32)) * (0.35 / 100)
-    out = img + d
+    tab = ((ws[:, None] * np.array(shadows, np.float32) + wm[:, None] * np.array(midtones, np.float32) +
+            wh[:, None] * np.array(highlights, np.float32)) * (0.35 / 100)).astype(np.float32)[None]
+    d = cv2.remap(tab, cv2.multiply(L, 4095.0), np.zeros_like(L), cv2.INTER_LINEAR,
+                  borderMode=cv2.BORDER_REPLICATE)
+    out = cv2.add(img, d)
     if preserve:
-        out = out + (L - luma(out))[..., None]
-    return _clip(out.astype(np.float32))
+        corr = cv2.subtract(L, cv2.transform(out, _LUMA_ROW))
+        out = cv2.add(out, cv2.merge([corr, corr, corr]))
+    return _clip(out)
+
+
+_LUMA_ROW = np.array([[0.299, 0.587, 0.114]], np.float32)
 
 
 _SC_RANGES = ["Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Whites", "Neutrals", "Blacks"]
 
 
 def op_selective_color(img, adjust, relative=True):
-    """Selective Color: adjust = {range: (cyan, magenta, yellow, black)} percent."""
-    r, g, b = img[..., 0], img[..., 1], img[..., 2]
-    mx = img.max(-1); mn = img.min(-1)
-    mid = img.sum(-1) - mx - mn
+    """Selective Color: adjust = {range: (cyan, magenta, yellow, black)} percent.
+    Worked per channel with OpenCV (every core); same result as the formula below:
+    out(cmy) = cmy + sum over ranges of weight * (c,m,y + k) * (cmy if relative else 1)."""
+    if np.asarray(img).ndim != 3 or img.shape[0] * img.shape[1] < 64:
+        return _selective_color_np(img, adjust, relative)
+    img = np.ascontiguousarray(img, np.float32)
+    r, g, b = cv2.split(img)
+    mx = cv2.max(cv2.max(r, g), b)
+    mn = cv2.min(cv2.min(r, g), b)
+    mid = cv2.subtract(cv2.subtract(cv2.add(cv2.add(r, g), b), mx), mn)
+    top = cv2.subtract(mx, mid)
+    low = cv2.subtract(mid, mn)
+    zero = np.float32(0)
+
+    def where(mask_src, ref, val):
+        return np.where(mask_src == ref, val, zero)
     w = {                                      # only the colour ranges this step uses are computed
-        "Reds": lambda: np.where(r == mx, mx - mid, 0), "Greens": lambda: np.where(g == mx, mx - mid, 0),
-        "Blues": lambda: np.where(b == mx, mx - mid, 0), "Cyans": lambda: np.where(r == mn, mid - mn, 0),
-        "Magentas": lambda: np.where(g == mn, mid - mn, 0), "Yellows": lambda: np.where(b == mn, mid - mn, 0),
-        "Whites": lambda: np.clip((mn - 0.5) * 2, 0, 1), "Blacks": lambda: np.clip((0.5 - mx) * 2, 0, 1),
-        "Neutrals": lambda: 1 - (np.abs(mx - 0.5) + np.abs(mn - 0.5)),
+        "Reds": lambda: where(r, mx, top), "Greens": lambda: where(g, mx, top),
+        "Blues": lambda: where(b, mx, top), "Cyans": lambda: where(r, mn, low),
+        "Magentas": lambda: where(g, mn, low), "Yellows": lambda: where(b, mn, low),
+        "Whites": lambda: cv2.multiply(cv2.subtract(mn, 0.5), 2.0),
+        "Blacks": lambda: cv2.multiply(cv2.subtract(0.5, mx), 2.0),
+        "Neutrals": lambda: cv2.subtract(1.0, cv2.add(cv2.absdiff(mx, 0.5), cv2.absdiff(mn, 0.5))),
     }
-    cmy = 1 - img
-    out = cmy.copy()
+    cmy = [cv2.subtract(1.0, ch) for ch in (r, g, b)]
+    out = [c.copy() for c in cmy]
     for name, vals in adjust.items():
         if name not in w or not any(vals):
             continue
-        wt = np.clip(w[name](), 0, 1).astype(np.float32)[..., None]
+        wt = np.clip(w[name](), 0, 1, dtype=np.float32)
         c, m, y, k = [float(v) / 100 for v in vals]
-        adj = np.array([c, m, y], np.float32) + k
-        base = cmy if relative else 1.0
-        out = out + wt * adj * base
-    return _clip((1 - np.clip(out, 0, 1)).astype(np.float32))
+        for ch, a in enumerate((c + k, m + k, y + k)):
+            if a:
+                t = cv2.multiply(wt, cmy[ch], scale=a) if relative else cv2.multiply(wt, a)
+                out[ch] = cv2.add(out[ch], t)
+    res = [cv2.subtract(1.0, np.clip(o, 0, 1, out=o)) for o in out]
+    return _clip(cv2.merge(res))
 
 
 def op_split_tone(img, shadows=0, highlights=0):
@@ -540,15 +610,23 @@ def op_black_white(img, weights=None, tint=None):
     """Photoshop's Black & White adjustment: grey = smallest channel + the
     "primary" part (largest - middle) times its colour's slider + the
     "secondary" part (middle - smallest) times its colour's slider."""
+    if np.asarray(img).ndim != 3 or img.shape[0] * img.shape[1] < 64:
+        return _black_white_np(img, weights, tint)
     w = dict(BW_DEFAULT)
     w.update(weights or {})
-    mx = img.max(-1); mn = img.min(-1)
-    mid = img.sum(-1) - mx - mn
-    imax = img.argmax(-1); imin = img.argmin(-1)
-    prim = np.array([w[n] for n in _BW_PRIMARY], np.float32) / 100
-    sec = np.array([w[n] for n in _BW_SECONDARY], np.float32) / 100   # indexed by the smallest channel
-    y = mn + (mx - mid) * prim[imax] + (mid - mn) * sec[imin]
-    out = np.repeat(np.clip(y, 0, 1)[..., None], 3, axis=-1).astype(np.float32)
+    prim = [w[n] / 100 for n in _BW_PRIMARY]
+    sec = [w[n] / 100 for n in _BW_SECONDARY]          # indexed by the smallest channel
+    img = np.ascontiguousarray(img, np.float32)
+    r, g, b = cv2.split(img)
+    mx = cv2.max(cv2.max(r, g), b)
+    mn = cv2.min(cv2.min(r, g), b)
+    mid = cv2.subtract(cv2.subtract(cv2.add(cv2.add(r, g), b), mx), mn)
+    # which channel is largest / smallest (first one wins a tie, like argmax/argmin)
+    pw = np.where(r == mx, np.float32(prim[0]), np.where(g == mx, np.float32(prim[1]), np.float32(prim[2])))
+    sw = np.where(r == mn, np.float32(sec[0]), np.where(g == mn, np.float32(sec[1]), np.float32(sec[2])))
+    y = cv2.add(mn, cv2.add(cv2.multiply(cv2.subtract(mx, mid), pw), cv2.multiply(cv2.subtract(mid, mn), sw)))
+    y = np.clip(y, 0, 1, out=y)
+    out = cv2.merge([y, y, y])
     if tint:                                   # (hue degrees, strength %)
         out = op_hsl(out, colorize=(float(tint[0]), float(tint[1]), 0))
     return out
@@ -854,17 +932,40 @@ def _eir_map(x, irl, st, vis, ir, a, b, c, vgain, damp):
 
 def op_eir(img, st, vis=0, ir=2, pct=8.0, lum_pct=50.0, a=0.5, b=1.0, c=0.12, vgain=2.0, damp=0.0,
            highlights=1.0):
+    if np.asarray(img).ndim != 3 or img.shape[0] * img.shape[1] < 64:
+        return _eir_np(img, st, vis, ir, pct, lum_pct, a, b, c, vgain, damp, highlights)
+    # the same maths as _eir_linear / _eir_map, worked on one channel at a time
+    # (2-D arrays and OpenCV: no (h, w, 3) stacking or reductions across colours)
     vis, ir = int(vis), int(ir)
-    x, irl = _eir_linear(img, st, vis, ir)
-    out = np.clip(_eir_map(x, irl, st, vis, ir, a, b, c, vgain, damp) / st["hi"], 0, None)
+    img = np.ascontiguousarray(img, np.float32)
+    ch = cv2.split(img)
+    gains = [float(g) for g in st["gains"]]
+
+    def lin(k):
+        return np.power(np.clip(cv2.multiply(ch[k], gains[k]), 0, 1), 2.2)
+    xv, xi = lin(vis), lin(ir)
+    irl = xi if vis != 1 else cv2.multiply(cv2.add(xv, xi), 0.5)
+    v = cv2.multiply(np.maximum(cv2.subtract(xv, xi), 0), float(vgain))
+    if damp:
+        v = cv2.multiply(v, np.clip(1 - irl / st["ir_hi"], 0, 1) ** float(damp))
+    k = 1.0 / float(st["hi"])
+    o = [np.maximum(cv2.multiply(irl, k), 0),
+         np.maximum(cv2.multiply(v, float(a) * k), 0),
+         np.maximum(cv2.addWeighted(v, float(b) * k, irl, float(c) * k, 0.0), 0)]
     if highlights:
         # where the channels the map reads are clipped, visible and IR can't be told
         # apart: let those areas go pale cyan-white, as overexposed sky and snow do on film
-        top = np.maximum(img[..., vis], img[..., ir])
-        hl = (np.clip((top - 0.90) / 0.08, 0, 1) * float(highlights))[..., None]
-        lvl = np.maximum(out.max(2, keepdims=True), 0.85)
-        out = out * (1 - hl) + hl * lvl * np.array([0.93, 0.98, 1.0], np.float32)
-    return np.power(np.clip(out, 0, 1), 1 / 2.2).astype(np.float32)
+        top = cv2.max(ch[vis], ch[ir])
+        hl = np.clip(cv2.multiply(cv2.subtract(top, 0.90), 1 / 0.08), 0, 1)
+        if highlights != 1.0:
+            hl = cv2.multiply(hl, float(highlights))
+        if hl.any():
+            lvl = np.maximum(cv2.max(cv2.max(o[0], o[1]), o[2]), 0.85)
+            keep = cv2.subtract(1.0, hl)
+            hlv = cv2.multiply(hl, lvl)
+            for i, t in enumerate((0.93, 0.98, 1.0)):
+                o[i] = cv2.add(cv2.multiply(o[i], keep), cv2.multiply(hlv, t))
+    return cv2.merge([np.power(np.clip(x, 0, 1), np.float32(1 / 2.2)).astype(np.float32) for x in o])
 
 
 # ------------------------------------------------- Aerochrome by white balance
@@ -1003,6 +1104,9 @@ def step_margin(steps, full_width, scale):
         elif s.get("op") == "scnr":
             import ir_astro as AS
             m += AS.SCNR_MARGIN
+        elif s.get("op") == "hsl":
+            if s.get("ranges") and not s.get("colorize"):
+                m += 3                 # colour ranges are read from a 5x5-smoothed copy
         else:
             m += R.detail_margin(s, full_width, scale)
     return m
@@ -1168,12 +1272,37 @@ def _apply_tables(img, group, ctx):
     ramp = _RAMP
     for i, s in group:
         ramp = run_step(ramp, s, ctx, i)
-    tab = np.ascontiguousarray(ramp[:, 0, :].T)              # (3, N)
-    idx = np.clip(img * (_TN - 1) + 0.5, 0, _TN - 1).astype(np.uint16)
-    out = np.empty(img.shape, np.float32)
-    for c in range(3):
-        out[..., c] = tab[c][idx[..., c]]
-    return out
+    return _lookup3(img, np.ascontiguousarray(ramp[:, 0, :].T))      # (3, N)
+
+
+def _lookup3(img, tab):
+    """Per-channel lookup: tab is (3, N) float32 over 0..1 (values outside take the end
+    entries). One OpenCV remap does all three channels: the photo is read as one wide
+    grey image, x = the value's place in the table and y = which channel's table row;
+    each value takes its nearest entry (as the steps themselves use 16384-entry tables)."""
+    _TN = tab.shape[1]
+    h, w = img.shape[:2]
+    if h * w < 64:
+        idx = np.clip(img * (_TN - 1) + 0.5, 0, _TN - 1).astype(np.uint16)
+        return np.stack([tab[c][idx[..., c]] for c in range(3)], -1).astype(np.float32)
+    mx = cv2.multiply(np.ascontiguousarray(img, np.float32).reshape(h, w * 3), float(_TN - 1))
+    out = cv2.remap(tab, mx, _row_map(h, w), cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE)
+    return out.reshape(h, w, 3)
+
+
+_ROWMAPS = {}
+
+
+def _row_map(h, w):
+    """(h, w*3) float map of 0, 1, 2, 0, 1, 2... (the channel of each value), cached."""
+    m = _ROWMAPS.get((h, w))
+    if m is None:
+        m = np.ascontiguousarray(np.broadcast_to(np.arange(3, dtype=np.float32), (h, w, 3)).reshape(h, w * 3))
+        if h * w <= 3_000_000:                    # previews: kept (big bands are rarely the same size twice)
+            if len(_ROWMAPS) > 4:
+                _ROWMAPS.clear()
+            _ROWMAPS[(h, w)] = m
+    return m
 
 
 def run_steps(img, steps, ctx, lo=0, hi=None):
@@ -1229,12 +1358,37 @@ def render_full(src_u, steps, ctx, rows=None, progress=None, workers=None):
     photo, so the result doesn't depend on the bands. Per-pixel steps in a row run as
     one lookup table, as in run_steps. rows: most rows per band (default from BAND_PIXELS)."""
     h, w = src_u.shape[:2]
-    c = dict(ctx, scale=1.0, full_width=w)
+    c = dict(ctx, scale=1.0, full_width=w, origin=(0, 0))
+    return _run_banded(to_float(src_u), steps, c, 0, len(steps), rows, progress, workers)
+
+
+PREVIEW_BANDS_FROM = 600_000       # pixels: smaller views aren't worth splitting
+PREVIEW_WORKERS = max(1, min(8, (os.cpu_count() or 2) - 1))   # a screen-sized view needs little memory
+
+
+def run_steps_banded(img, steps, ctx, lo=0, hi=None, workers=None):
+    """run_steps on several cores: each step in horizontal bands (with the step's
+    margin), as render_full does. ctx: as for run_steps (scale, full_width, origin of
+    img on the scaled photo). Small images, or one core, just use run_steps."""
+    hi = len(steps) if hi is None else hi
+    workers = PREVIEW_WORKERS if workers is None else max(1, workers)
+    if workers < 2 or img.shape[0] * img.shape[1] < PREVIEW_BANDS_FROM or img.shape[0] < 512 or hi <= lo:
+        return run_steps(img, steps, ctx, lo, hi)
+    c = dict(ctx)
+    c.setdefault("origin", (0, 0))
+    return _run_banded(np.ascontiguousarray(img, np.float32), steps, c, lo, hi, None, None, workers)
+
+
+def _run_banded(cur, steps, c, lo_all, hi_all, rows, progress, workers):
+    h, w = cur.shape[:2]
+    full_w = c.get("full_width", w)
+    scale = c.get("scale", 1.0)
+    ox, oy = c.get("origin") or (0, 0)
     stats = c.setdefault("stats", {})
     workers = RENDER_WORKERS if workers is None else max(1, workers)
     cap = max(64, int(rows) if rows else BAND_PIXELS // max(w, 1))
     units = []                         # (lo, hi): a run of per-pixel steps, or one step
-    i, n = 0, len(steps)
+    i, n = lo_all, hi_all
     while i < n:
         j = i + 1
         if _is_pointwise(steps[i], c, i):
@@ -1242,7 +1396,6 @@ def render_full(src_u, steps, ctx, rows=None, progress=None, workers=None):
                 j += 1
         units.append((i, j))
         i = j
-    cur = to_float(src_u)
     if not units:
         return cur
     pool = None
@@ -1254,7 +1407,7 @@ def render_full(src_u, steps, ctx, rows=None, progress=None, workers=None):
             s0 = steps[lo]
             # an automatic step not measured yet measures on what it's given: give it the whole photo
             whole = any(steps[t].get("op") in AUTO_OPS and t not in stats for t in range(lo, hi))
-            m = 0 if hi - lo > 1 or _is_pointwise(s0, c, lo) else step_margin([s0], w, 1.0)
+            m = 0 if hi - lo > 1 or _is_pointwise(s0, c, lo) else step_margin([s0], full_w, scale)
             if whole:
                 bands = [(0, h)]
             else:
@@ -1265,20 +1418,22 @@ def render_full(src_u, steps, ctx, rows=None, progress=None, workers=None):
                     nb = workers
                 step_rows = -(-h // nb)
                 bands = [(y0, min(h, y0 + step_rows)) for y0 in range(0, h, step_rows)]
+            if len(bands) == 1:
+                cur = run_steps(cur, steps, c, lo, hi)
+                if progress:
+                    progress((k + 1) / len(units))
+                continue
             nxt = np.empty((h, w, 3), np.float32)
 
             def band(b, lo=lo, hi=hi, m=m, src=cur, dst=nxt):
                 y0, y1 = b
                 a0, a1 = max(0, y0 - m), min(h, y1 + m)
-                part = run_steps(src[a0:a1], steps, dict(c, origin=(0, a0)), lo, hi)
+                part = run_steps(src[a0:a1], steps, dict(c, origin=(ox, oy + a0)), lo, hi)
                 dst[y0:y1] = part[y0 - a0:y1 - a0]
                 return y1 - y0
 
             done = 0
-            if pool is None or len(bands) == 1:
-                results = map(band, bands)
-            else:
-                results = pool.map(band, bands)
+            results = map(band, bands) if pool is None else pool.map(band, bands)
             for r in results:
                 done += r
                 if progress:
@@ -2323,3 +2478,91 @@ def mask_context(params, base_w, base_h, focal35=None):
         M, _, _ = R.geometry(base_w, base_h, float(p.get("angle", 0) or 0), p.get("crop"), persp_of(p, focal35))
         out["geom_inv"] = np.linalg.inv(M).tolist()
     return out
+
+
+# ---- small-image versions (plain numpy): OpenCV refuses some calls on 1-2 pixel images
+def _color_balance_np(img, shadows=(0, 0, 0), midtones=(0, 0, 0), highlights=(0, 0, 0), preserve=True):
+    """Color Balance: per tone (cyan-red, magenta-green, yellow-blue), -100..100."""
+    L = luma(img)
+    ws = np.clip(1 - L / 0.5, 0, 1) ** 1.2
+    wh = np.clip((L - 0.5) / 0.5, 0, 1) ** 1.2
+    wm = np.clip(1 - ws - wh, 0, 1)
+    d = (ws[..., None] * np.array(shadows, np.float32) + wm[..., None] * np.array(midtones, np.float32) +
+         wh[..., None] * np.array(highlights, np.float32)) * (0.35 / 100)
+    out = img + d
+    if preserve:
+        out = out + (L - luma(out))[..., None]
+    return _clip(out.astype(np.float32))
+
+
+def _vibrance_np(img, vibrance=0, saturation=0):
+    if not vibrance and not saturation:
+        return img
+    r, g, b = cv2.split(np.ascontiguousarray(img, np.float32))
+    y = r * 0.299 + g * 0.587 + b * 0.114
+    sat = cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)
+    f = 1 + saturation / 100 + vibrance / 100 * (1 - np.clip(sat * 1.5, 0, 1))
+    yk = y * (1 - f)
+    return _clip(cv2.merge([r * f + yk, g * f + yk, b * f + yk]))
+
+
+def _selective_color_np(img, adjust, relative=True):
+    """Selective Color: adjust = {range: (cyan, magenta, yellow, black)} percent."""
+    r, g, b = img[..., 0], img[..., 1], img[..., 2]
+    mx = img.max(-1); mn = img.min(-1)
+    mid = img.sum(-1) - mx - mn
+    w = {                                      # only the colour ranges this step uses are computed
+        "Reds": lambda: np.where(r == mx, mx - mid, 0), "Greens": lambda: np.where(g == mx, mx - mid, 0),
+        "Blues": lambda: np.where(b == mx, mx - mid, 0), "Cyans": lambda: np.where(r == mn, mid - mn, 0),
+        "Magentas": lambda: np.where(g == mn, mid - mn, 0), "Yellows": lambda: np.where(b == mn, mid - mn, 0),
+        "Whites": lambda: np.clip((mn - 0.5) * 2, 0, 1), "Blacks": lambda: np.clip((0.5 - mx) * 2, 0, 1),
+        "Neutrals": lambda: 1 - (np.abs(mx - 0.5) + np.abs(mn - 0.5)),
+    }
+    cmy = 1 - img
+    out = cmy.copy()
+    for name, vals in adjust.items():
+        if name not in w or not any(vals):
+            continue
+        wt = np.clip(w[name](), 0, 1).astype(np.float32)[..., None]
+        c, m, y, k = [float(v) / 100 for v in vals]
+        adj = np.array([c, m, y], np.float32) + k
+        base = cmy if relative else 1.0
+        out = out + wt * adj * base
+    return _clip((1 - np.clip(out, 0, 1)).astype(np.float32))
+
+
+def _black_white_np(img, weights=None, tint=None):
+    """Photoshop's Black & White adjustment: grey = smallest channel + the
+    "primary" part (largest - middle) times its colour's slider + the
+    "secondary" part (middle - smallest) times its colour's slider."""
+    w = dict(BW_DEFAULT)
+    w.update(weights or {})
+    mx = img.max(-1); mn = img.min(-1)
+    mid = img.sum(-1) - mx - mn
+    imax = img.argmax(-1); imin = img.argmin(-1)
+    prim = np.array([w[n] for n in _BW_PRIMARY], np.float32) / 100
+    sec = np.array([w[n] for n in _BW_SECONDARY], np.float32) / 100   # indexed by the smallest channel
+    y = mn + (mx - mid) * prim[imax] + (mid - mn) * sec[imin]
+    out = np.repeat(np.clip(y, 0, 1)[..., None], 3, axis=-1).astype(np.float32)
+    if tint:                                   # (hue degrees, strength %)
+        out = op_hsl(out, colorize=(float(tint[0]), float(tint[1]), 0))
+    return out
+
+
+def _set_lum_np(c, l):
+    return _clip_color(c + (l - _lum(c))[..., None])
+
+
+def _eir_np(img, st, vis=0, ir=2, pct=8.0, lum_pct=50.0, a=0.5, b=1.0, c=0.12, vgain=2.0, damp=0.0,
+           highlights=1.0):
+    vis, ir = int(vis), int(ir)
+    x, irl = _eir_linear(img, st, vis, ir)
+    out = np.clip(_eir_map(x, irl, st, vis, ir, a, b, c, vgain, damp) / st["hi"], 0, None)
+    if highlights:
+        # where the channels the map reads are clipped, visible and IR can't be told
+        # apart: let those areas go pale cyan-white, as overexposed sky and snow do on film
+        top = np.maximum(img[..., vis], img[..., ir])
+        hl = (np.clip((top - 0.90) / 0.08, 0, 1) * float(highlights))[..., None]
+        lvl = np.maximum(out.max(2, keepdims=True), 0.85)
+        out = out * (1 - hl) + hl * lvl * np.array([0.93, 0.98, 1.0], np.float32)
+    return np.power(np.clip(out, 0, 1), 1 / 2.2).astype(np.float32)

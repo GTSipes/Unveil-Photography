@@ -345,6 +345,15 @@ class MainWindow(QtWidgets.QMainWindow):
                               + (f", {gone} no longer on disk" if gone else ""))
             except Exception as e:
                 core.alog(f"Blur check results: update skipped ({e})", "warning", exc=True)
+            try:
+                svc = core.focus_service()
+                m, r, gone = svc.upgrade_noise(cancel=self._upgrade_stop)
+                if m or r:
+                    core.alog(f"Blur check allows for high-ISO grain now: {r} photo{'s' if r != 1 else ''} "
+                              f"at high ISO measured again, {m} marked"
+                              + (f", {gone} no longer on disk" if gone else ""))
+            except Exception as e:
+                core.alog(f"Blur check grain update skipped ({e})", "warning", exc=True)
         threading.Thread(target=work, daemon=True, name="focus-upgrade").start()
 
     def closeEvent(self, e):

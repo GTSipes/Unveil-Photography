@@ -295,12 +295,33 @@ def _blur_maps(g, grid=GRID, floor=1.5 / 255):
 
 
 SHARP_REF = 0.70          # 1 - blur of a crisp photo at the analysed size
+NOISE_FLOOR = 1.5         # neighbour differences below this many x the noise (before the median filter) are noise
+NOISE_ISO = 1600          # photos checked before the noise floor existed are re-checked from this ISO
+_LAPK = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+
+
+def noise_sigma(g, tile=32, q=20):
+    """Noise of a grey image (0..1 floats): Immerkaer's estimate in each tile, taken
+    from the smoother tiles (a low percentile) so edges and texture don't count;
+    nearly black or white tiles are left out (clipping hides noise there)."""
+    c = np.abs(cv2.filter2D(g, -1, _LAPK, borderType=cv2.BORDER_REFLECT))
+    h, w = g.shape
+    h, w = h - h % tile, w - w % tile
+    if h < tile or w < tile:
+        return float(np.median(c)) / (0.6745 * 6.0)
+    ct = c[:h, :w].reshape(h // tile, tile, w // tile, tile).transpose(0, 2, 1, 3).reshape(-1, tile * tile)
+    m = g[:h, :w].reshape(h // tile, tile, w // tile, tile).mean((1, 3)).ravel()
+    ok = (m > 0.03) & (m < 0.97)
+    if ok.sum() < 8:
+        ok[:] = True
+    return float(np.percentile(np.median(ct[ok], axis=1), q)) / (0.6745 * 6.0)
 
 
 def analyse(grey):
     """Score one grey image (0..1 floats). Returns a dict of measurements (the
     "features" a per-camera model can be trained on later); see `classify`."""
     u8 = (np.clip(grey, 0, 1) * 255).astype(np.uint8)
+    sig = noise_sigma(u8.astype(np.float32) / 255)       # before the median filter softens it
     g = cv2.medianBlur(u8, 3).astype(np.float32) / 255
     # dark or flat exposures (indoor IR, dusk) have their detail squeezed into a few
     # grey levels; stretch them (up to 4x) so their detail can be judged like any other
@@ -310,7 +331,10 @@ def analyse(grey):
         gain = float(min(4.0, max(1.0, 0.9 / (hi - lo))))
         g = np.clip((g - lo) * gain, 0, 1)
     h, w = g.shape
-    B, S, ys, xs = _blur_maps(g)
+    # high-ISO grain looks like fine detail: differences at the grain's level are
+    # ignored, so a soft but grainy photo isn't called sharp (clean photos: no change)
+    sig *= gain
+    B, S, ys, xs = _blur_maps(g, floor=max(1.5 / 255, NOISE_FLOOR * sig))
     # tiles with structure: mean neighbour difference above a noise-ish floor
     textured = S.max(0) > 0.004
     sharp_dir = 1 - B                                   # per direction
@@ -353,7 +377,8 @@ def analyse(grey):
             "tiles": tiles.round(1).tolist(), "dir_sharp": [round(x, 3) for x in ds],
             "anisotropy": round(anis, 3), "angle": angle, "mean": round(mean, 3),
             "structure": round(structure, 3), "gain": round(gain, 2),
-            "p99": round(p99, 3), "dark_frac": round(dark_frac, 3), "points": pts, "version": VERSION}
+            "p99": round(p99, 3), "dark_frac": round(dark_frac, 3), "points": pts,
+            "noise": round(sig, 5), "noise_aware": True, "version": VERSION}
 
 
 def classify(a, model=None):
@@ -1403,6 +1428,47 @@ class FocusService:
                         if rec is not None:
                             rec["faces_upright"] = True
                     marked += 1
+            except Exception:
+                missing += 1
+            if progress:
+                progress(i, len(todo))
+        if marked or remeasured:
+            with self.lock:
+                if remeasured:
+                    self.regroup()
+                self.store.save()
+        return marked, remeasured, missing
+
+    def upgrade_noise(self, cancel=None, progress=None):
+        """Photos checked before the blur check allowed for high-ISO grain (Dec 13,
+        2026) have no 'noise_aware' mark. Those shot at ISO NOISE_ISO or above (or
+        with no ISO recorded) are measured again; the rest just get the mark, since
+        their result can't change much. Keep/Delete decisions are kept. Returns
+        (marked, remeasured, missing)."""
+        with self.lock:
+            todo = [(k, r.get("src"), r.get("iso")) for k, r in self.store.data.items()
+                    if "score" in r and not r.get("noise_aware")]
+        marked = remeasured = missing = 0
+        for i, (key, src, iso) in enumerate(todo, 1):
+            if cancel is not None and cancel.is_set():
+                break
+            try:
+                f = Path(src or "")
+                if iso is not None and float(iso) < NOISE_ISO:
+                    with self.lock:
+                        rec = self.store.data.get(key)
+                        if rec is not None:
+                            rec["noise_aware"] = True
+                    marked += 1
+                elif not src or not f.is_file():
+                    missing += 1
+                else:
+                    a = analyse(load_grey(f))
+                    with self.lock:
+                        rec = self.store.data.get(key)
+                        if rec is not None:
+                            rec.update(a)
+                    remeasured += 1
             except Exception:
                 missing += 1
             if progress:
