@@ -124,6 +124,8 @@ class LibraryTab(QtWidgets.QWidget):
         self.grid.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.grid.itemSelectionChanged.connect(self._show_selected)
         self.grid.itemDoubleClicked.connect(lambda it: self.openInDevelop.emit(str(self._entry(it)["path"])))
+        self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self._grid_menu)
         self.want_timer = QtCore.QTimer(self)
         self.want_timer.setSingleShot(True)
         self.want_timer.setInterval(50)
@@ -711,10 +713,43 @@ class LibraryTab(QtWidgets.QWidget):
         self._show_selected()
 
     def tag_selected(self):
+        self.set_tag(self.tag_box.currentData())
+
+    def _grid_menu(self, pos):
+        """Right-click on the photos: set the filter tag of the whole selection."""
+        it = self.grid.itemAt(pos)
+        if it is not None and not it.isSelected():          # right-click outside the selection: just that one
+            self.grid.setCurrentItem(it)
+            self.grid.clearSelection()
+            it.setSelected(True)
         sel = self._selected()
         if not sel:
             return
-        tag = self.tag_box.currentData()
+        n = len(sel)
+        same = {e.get("tag") or "" for e in sel}
+        menu = QtWidgets.QMenu(self)
+        head = menu.addAction(f"Filter for {n} photo{'s' if n != 1 else ''}:" if n > 1 else "Filter:")
+        head.setEnabled(False)
+        grp = QtGui.QActionGroup(menu)
+        for k, v in LB.FILTERS.items():
+            a = menu.addAction(v[0])
+            a.setCheckable(True)
+            a.setChecked(len(same) == 1 and k in same)
+            grp.addAction(a)
+            a.triggered.connect(lambda _=False, k=k: self.set_tag(k))
+        if len(same) > 1:
+            menu.addSeparator()
+            note = menu.addAction("(the selection has mixed filters)")
+            note.setEnabled(False)
+        self._menu = menu                                      # kept for the self-test
+        menu.popup(self.grid.viewport().mapToGlobal(pos))
+
+    def set_tag(self, tag):
+        """Set the filter tag (and so the RAW white balance) of every selected photo."""
+        sel = self._selected()
+        if not sel:
+            return
+        tag = tag or ""
         LB.tags().set(self._all_files(sel), tag)
         for e in sel:
             e["tag"] = tag

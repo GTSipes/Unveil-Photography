@@ -1984,6 +1984,64 @@ def _():
     return "105NCD90 shown and opened after import"
 
 
+@check("library tab: right-click sets the filter tag of every selected photo (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil import library as LB
+    from unveil.app import MainWindow
+    d = TMP / "tagmenu"
+    d.mkdir(exist_ok=True)
+    names = [f"DSC_{1100 + i}.jpg" for i in range(4)]
+    for i, n in enumerate(names):
+        cv2.imwrite(str(d / n), cv2.cvtColor(scene(300, 200, 80 + i), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    try:
+        lib = w.library
+        w.resize(1400, 900)
+        w.show()
+        lib.open_folder(d)
+        t = time.time()
+        while len(getattr(lib, "entries", [])) < 4 and time.time() - t < 30:
+            app.processEvents()
+            time.sleep(0.02)
+        items = [lib.grid.item(i) for i in range(lib.grid.count())]
+        by_name = {Path(lib._entry(it)["path"]).name: it for it in items}
+        lib.grid.clearSelection()
+        for n in names[:3]:
+            by_name[n].setSelected(True)
+        pos = lib.grid.visualItemRect(by_name[names[1]]).center()
+        lib._grid_menu(pos)
+        acts = {a.text(): a for a in lib._menu.actions()}
+        assert acts and next(iter(acts)).startswith("Filter for 3 photos"), list(acts)
+        acts[LB.FILTERS["720"][0]].trigger()
+        lib._menu.close()
+        got = {n: LB.tags().get(d / n) for n in names}
+        assert all(got[n] == "720" for n in names[:3]) and got[names[3]] != "720", got
+        # mixed selection is shown as such; right-click on a photo outside the selection picks just it
+        by_name[names[3]].setSelected(True)
+        lib._grid_menu(pos)
+        assert any("mixed" in a.text() for a in lib._menu.actions())
+        lib._menu.close()
+        lib.grid.clearSelection()
+        by_name[names[0]].setSelected(True)
+        lib._grid_menu(lib.grid.visualItemRect(by_name[names[2]]).center())
+        assert [Path(e["path"]).name for e in lib._selected()] == [names[2]]
+        acts = {a.text(): a for a in lib._menu.actions()}
+        assert acts[LB.FILTERS["720"][0]].isChecked()
+        acts[LB.FILTERS[""][0]].trigger()
+        lib._menu.close()
+        assert not LB.tags().get(d / names[2]) and LB.tags().get(d / names[0]) == "720"
+    finally:
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return "3 photos tagged 720nm in one go; mixed selection flagged; untag works"
+
+
 @check("every built-in look copes with black, white, flat, dark and tiny photos")
 def _():
     import warnings

@@ -18,6 +18,13 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.6.2
+  - Library tab: right-click a selection of photos to set the filter for all of
+    them at once (Hoya R72 / 720nm, Full spectrum, ...). The filter also sets the
+    RAW white balance used when they are cleaned. A tick shows the filter they
+    share; a note shows if the selection has mixed filters. Right-clicking a photo
+    outside the selection picks just that photo.
+
 New in 1.6.1
   - Library tab: after "Import from card...", the folder list on the left is read
     again from disk, so new camera folders (e.g. 106NCD90) appear right away, open
