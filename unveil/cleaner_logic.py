@@ -25,6 +25,7 @@ NOISE_PRESETS = {                      # label -> (--nr, --nr-chroma)
     "Light": (0.6, 0.8),
     "Normal": (1.0, 1.0),
     "Strong": (1.8, 1.5),
+    "High quality (slower)": (1.0, 1.0),   # non-local means for brightness (see NOISE_METHOD)
 }
 RAW_FORMATS = {"TIFF (16-bit)": "tif", "DNG (stays raw)": "dng", "TIFF + DNG (both)": "tif+dng",
                "PNG (16-bit)": "png", "JPEG": "jpg"}
@@ -141,6 +142,9 @@ def job_summary(job):
     return what, out, ", ".join(opts)
 
 
+NOISE_METHOD = {"High quality (slower)": "nlm"}     # label -> --nr-method (default: pyramid)
+
+
 def build_args(s, mode="fix", set_global=True):
     """Turn the window's settings into the script's own options."""
     nr, nrc = NOISE_PRESETS.get(s["noise"], NOISE_PRESETS["Normal"])
@@ -151,6 +155,8 @@ def build_args(s, mode="fix", set_global=True):
             "--bright", f"{2 ** float(s['bright_stops']):.4f}",
             "--nr", str(nr), "--nr-chroma", str(nrc),
             "--workers", "0", "--cpu-cores", "0"]           # automatic: cores and free memory decide
+    if NOISE_METHOD.get(s["noise"]):
+        argv += ["--nr-method", NOISE_METHOD[s["noise"]]]
     if s["recursive"]:
         argv.append("--recursive")
     if s["detect_each"]:

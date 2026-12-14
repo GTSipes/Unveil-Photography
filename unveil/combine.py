@@ -28,8 +28,8 @@ MODES = {
 ROLE_NAMES = {"vis": "Visible (colour, hot-mirror filter)", "uv": "UV (bandpass)", "ir": "Infrared (e.g. R72)"}
 
 
-def load(path, hotpixel_map=None, raw_wb="as-shot"):
-    img, info = C.load_photo(path, hotpixel_map, raw_wb=raw_wb)
+def load(path, hotpixel_map=None, raw_wb="as-shot", denoise=True):
+    img, info = C.load_photo(path, hotpixel_map, raw_wb=raw_wb, denoise=denoise)
     return np.ascontiguousarray(C.to_float(img), np.float32), info
 
 
@@ -187,11 +187,27 @@ def run(mode, paths, hotpixel_map=None, do_align=True, balance=True, preview=0, 
 
 
 def stack_run(paths, hotpixel_map=None, method="sigma", do_align=True, raw_wb="as-shot", progress=None, stop=None,
-              darks=(), flats=()):
-    """Stack night-sky frames (see ir_astro.stack). Returns (float RGB, notes)."""
+              darks=(), flats=(), finish_noise=True):
+    """Stack night-sky frames (see ir_astro.stack). Returns (float RGB, notes).
+    The frames are loaded without noise reduction (averaging removes noise without
+    blurring what each frame adds); what noise is left is smoothed lightly at the end."""
     import ir_astro as AS
-    return AS.stack(paths, lambda p: load(p, hotpixel_map, raw_wb)[0], method=method, align=do_align,
-                    progress=progress, stop=stop, darks=darks, flats=flats)
+    img, notes = AS.stack(paths, lambda p: load(p, hotpixel_map, raw_wb, denoise=False)[0], method=method,
+                          align=do_align, progress=progress, stop=stop, darks=darks, flats=flats)
+    if finish_noise:
+        import ir_hotpixel_fix as H
+        u = H.in_bands(lambda b: H.denoise(b, 0.6, 0.8), C.to_u16(img))
+        img = C.to_float(u)
+        notes.append("light noise reduction after stacking")
+    return img, notes
+
+
+def burst_run(paths, hotpixel_map=None, size=1.0, noise="Normal", raw_wb="as-shot", sharpen=True, motion=True,
+              progress=None, stop=None):
+    """Hand-held night burst -> one photo (see ir_burst). Returns (uint16 RGB, notes)."""
+    import ir_burst as IB
+    return IB.merge(paths, hotpixel_map, size=size, noise=noise, raw_wb=raw_wb, sharpen=sharpen, motion=motion,
+                    progress=progress, stop=stop)
 
 
 # ================================================================== HDR merge

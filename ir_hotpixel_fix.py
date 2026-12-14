@@ -336,18 +336,21 @@ def _bt709_lut(bps=None):
     return _LUT["bt709"] if bps is None else _LUT[8 if bps == 8 else 16]
 
 
-def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0):
-    """Self-contained raw conversion (rawpy is used only to read the data), so
-    the output is the same on every computer and every LibRaw version:
-    black level -> camera white balance -> edge-aware demosaic -> camera colour
-    matrix -> sRGB (BT.709 curve, as LibRaw) -> camera orientation."""
-    vis = np.asarray(raw.raw_image_visible)
+def bayer_code(raw):
+    """OpenCV demosaic code for the camera's 2x2 colour pattern."""
     cols = np.asarray(raw.raw_colors_visible)
     desc = raw.color_desc.decode() if isinstance(raw.color_desc, bytes) else str(raw.color_desc)
     pattern = "".join(desc[int(c)] for c in cols[:2, :2].ravel())
     code = _CV_BAYER.get(pattern)
     if code is None:
         raise RuntimeError(f"unsupported CFA pattern {pattern}")
+    return code
+
+
+def bayer_u16(raw):
+    """The visible mosaic with the black level off, scaled to 16 bits (sensor orientation)."""
+    vis = np.asarray(raw.raw_image_visible)
+    cols = np.asarray(raw.raw_colors_visible)
     levels = np.asarray(raw.black_level_per_channel, np.float32)
     white = float(raw.white_level)
     scale = 65535.0 / max(white - float(levels.max()), 1.0)
@@ -356,19 +359,39 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0)
         u16 = cv2.subtract(vis.astype(np.float32), float(levels[0]))
     else:
         u16 = cv2.subtract(vis.astype(np.float32), levels[cols])               # per photosite
-    u16 = cv2.multiply(u16, scale, dtype=cv2.CV_16U)
-    u16 = cv2.copyMakeBorder(u16, 4, 4, 4, 4, cv2.BORDER_REFLECT_101)       # padding avoids bright edges
+    return cv2.multiply(u16, scale, dtype=cv2.CV_16U)
 
+
+def demosaic_u16(raw, u16=None):
+    """Edge-aware demosaic of the 16-bit mosaic: camera RGB, uint16, sensor orientation."""
+    u16 = bayer_u16(raw) if u16 is None else u16
+    u16 = cv2.copyMakeBorder(u16, 4, 4, 4, 4, cv2.BORDER_REFLECT_101)       # padding avoids bright edges
+    return cv2.cvtColor(u16, bayer_code(raw))[4:-4, 4:-4]
+
+
+def wb_gains(raw, wb=None):
+    """R, G, B multipliers, smallest = 1 (as LibRaw)."""
     if wb is not None:                                    # chosen white balance (R, G, B multipliers)
         wb = np.asarray(wb, np.float64)[:3]
     else:
         wb = np.asarray(raw.camera_whitebalance, np.float64)[:3]                # R, G, B as shot
     if not np.all(wb > 0):
         wb = np.asarray(raw.daylight_whitebalance, np.float64)[:3]
-    gain = wb / wb.min() if np.all(wb > 0) else np.ones(3)                    # as LibRaw: smallest = 1
+    return wb / wb.min() if np.all(wb > 0) else np.ones(3)
+
+
+def finish_camera_rgb(cam, raw, bps, wb=None, headroom=1.0, auto_bright=False, bright=1.0, orient=True,
+                      in_scale=None):
+    """Camera RGB (uint16 from demosaic_u16, or float 0..1) -> white balance -> camera
+    colour matrix -> sRGB (BT.709 curve) -> orientation. raw: anything with the
+    rawpy colour fields (camera_whitebalance, daylight_whitebalance, rgb_xyz_matrix,
+    sizes.flip)."""
+    if in_scale is None:
+        in_scale = 1 / 65535.0 if cam.dtype == np.uint16 else 1.0
+    gain = wb_gains(raw, wb)
     # headroom: keep colours white balance pushed above white (Develop's tone curve)
-    gain = gain / (65535.0 * float(headroom))
-    rgb = cv2.multiply(cv2.cvtColor(u16, code)[4:-4, 4:-4], (*gain.tolist(), 0.0), dtype=cv2.CV_32F)
+    gain = gain * (in_scale / float(headroom))
+    rgb = cv2.multiply(cam, (*gain.tolist(), 0.0), dtype=cv2.CV_32F)
     np.clip(rgb, 0, 1, out=rgb)
 
     cam_xyz = np.asarray(raw.rgb_xyz_matrix, np.float64)[:3, :3]
@@ -384,15 +407,26 @@ def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0)
     # BT.709 curve through a 16-bit lookup table (much faster than pow per pixel),
     # straight to the output bit depth
     out = _bt709_lut(bps)[cv2.multiply(rgb, (65535.0, 65535.0, 65535.0, 0.0), dtype=cv2.CV_16U)]
+    return orient_like_camera(out, raw) if orient else np.ascontiguousarray(out)
 
+
+def orient_like_camera(img, raw):
     flip = int(getattr(raw.sizes, "flip", 0) or 0)  # LibRaw: 3 = 180, 5 = 90 ccw, 6 = 90 cw
     if flip == 3:
-        out = out[::-1, ::-1]
+        img = img[::-1, ::-1]
     elif flip == 5:
-        out = np.rot90(out, 1)
+        img = np.rot90(img, 1)
     elif flip == 6:
-        out = np.rot90(out, -1)
-    return np.ascontiguousarray(out)
+        img = np.rot90(img, -1)
+    return np.ascontiguousarray(img)
+
+
+def render_bayer(raw, bps, auto_bright=False, bright=1.0, wb=None, headroom=1.0, orient=True):
+    """Self-contained raw conversion (rawpy is used only to read the data), so
+    the output is the same on every computer and every LibRaw version:
+    black level -> camera white balance -> edge-aware demosaic -> camera colour
+    matrix -> sRGB (BT.709 curve, as LibRaw) -> camera orientation."""
+    return finish_camera_rgb(demosaic_u16(raw), raw, bps, wb, headroom, auto_bright, bright, orient)
 
 
 def detect_raw(frame, sigma=8.0, min_frac=0.01, max_blob=2, iso_ratio=0.25):
@@ -686,6 +720,57 @@ def denoise(rgb, strength=1.0, chroma=1.0, levels=4, threads=None):
     # back to 8/16 bits: OpenCV rounds and clips to the range itself
     return cv2.multiply(out, (maxv,) * 3 + (0.0,), dtype=cv2.CV_16U if rgb.dtype == np.uint16 else cv2.CV_8U)
 
+
+
+def denoise_hq(rgb, strength=1.0, chroma=1.0):
+    """'High quality' noise reduction: colour as denoise(), brightness by non-local
+    means (patches compared across a 21x21 search area - keeps edges and fine
+    texture better, and removes the dark speckles the pyramid leaves at high ISO).
+    About 5x slower than denoise(). Tested on ISO 6400 D90 night shots (Dec 2026):
+    best of the classical filters tried, on real shot pairs and on simulated noise."""
+    if strength <= 0:
+        return denoise(rgb, 0.0, chroma)
+    base = denoise(rgb, 0.0, chroma) if chroma > 0 else rgb
+    maxv = 65535.0 if rgb.dtype == np.uint16 else 255.0
+    ycc = cv2.cvtColor(cv2.multiply(base, (1 / maxv,) * 3 + (0.0,), dtype=cv2.CV_32F), cv2.COLOR_RGB2YCrCb)
+    y = ycc[..., 0]
+    # noise of the brightness: neighbour differences, robust (MAD)
+    sig = _mad_sigma(np.diff(y[::2, ::2] if y.size > 4_000_000 else y, axis=1)) / np.sqrt(2.0)
+    h = float(1.6 * strength * sig * 65535.0)
+    if h <= 0:
+        return base
+    y16 = cv2.multiply(y, 65535.0, dtype=cv2.CV_16U)
+    y16 = cv2.fastNlMeansDenoising(y16, h=[h], templateWindowSize=7, searchWindowSize=21, normType=cv2.NORM_L1)
+    ycc[..., 0] = cv2.multiply(y16, 1 / 65535.0, dtype=cv2.CV_32F)
+    out = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+    return cv2.multiply(out, (maxv,) * 3 + (0.0,), dtype=cv2.CV_16U if rgb.dtype == np.uint16 else cv2.CV_8U)
+
+
+def in_bands(fn, img, rows=1536, margin=128):
+    """fn(img) worked in overlapping horizontal bands (bounded memory for very big
+    images), the overlaps cross-faded so no seam shows even if fn measures each band
+    a little differently."""
+    h = img.shape[0]
+    if h <= rows + 2 * margin:
+        return fn(img)
+    out = np.empty_like(img)
+    starts = list(range(0, h, rows))
+    prev = None                                   # (rows of the previous band's bottom overlap)
+    for y0 in starts:
+        y1 = min(h, y0 + rows)
+        a0, a1 = max(0, y0 - margin), min(h, y1 + margin)
+        part = fn(np.ascontiguousarray(img[a0:a1]))
+        core = part[y0 - a0:y1 - a0].astype(np.float32)
+        if prev is not None:                      # fade from the previous band over the first rows
+            n = min(len(prev), y1 - y0)
+            t = ((np.arange(n, dtype=np.float32) + 0.5) / n).reshape(-1, *([1] * (img.ndim - 1)))
+            core[:n] = prev[:n] * (1 - t) + core[:n] * t
+        out[y0:y1] = np.clip(core + (0.5 if img.dtype != np.float32 else 0), 0,
+                             np.iinfo(img.dtype).max if img.dtype != np.float32 else np.inf).astype(img.dtype)
+        # the previous band's view of the next rows (only the half of the margin
+        # that still has enough context of its own)
+        prev = part[y1 - a0:y1 - a0 + margin // 2].astype(np.float32) if y1 < h else None
+    return out
 
 
 # ======================================================================= DNG
@@ -1058,7 +1143,7 @@ class DiagLog:
         except Exception:
             script_md5 = None
         keep = ("raw_output", "sigma", "min_abs", "max_blob", "raw_min_abs", "raw_max_blob", "each_min_abs",
-                "detect_each", "detect_each_iso", "nr", "nr_chroma", "bright", "raw_border", "recursive", "video_samples",
+                "detect_each", "detect_each_iso", "nr", "nr_chroma", "nr_method", "bright", "raw_border", "recursive", "video_samples",
                 "video_motion", "map", "workers")
         header = {"record": "header", "version": 1, "created": stamp, "script_md5": script_md5,
                   "notes": notes or "", "settings": {k: getattr(args, k, None) for k in keep},
@@ -2253,7 +2338,10 @@ def fix_one(f, maps, args, out_dir):
             if b > 0 and min(out.shape[:2]) > 4 * b:    # the camera crops them from its JPEGs too
                 out = np.ascontiguousarray(out[b:-b, b:-b])
             if args.nr > 0 or args.nr_chroma > 0:
-                out = denoise(out, args.nr, args.nr_chroma)
+                if getattr(args, "nr_method", "pyramid") == "nlm":
+                    out = denoise_hq(out, args.nr, args.nr_chroma)
+                else:
+                    out = denoise(out, args.nr, args.nr_chroma)
             for x in rendered:
                 dst = out_dir / names[x]
                 save_rgb(dst, out, None, args.quality)
@@ -2654,6 +2742,8 @@ def build_parser():
                         help="[RAW] noise reduction strength for brightness detail (0 = off, 2 = strong)")
         sp.add_argument("--nr-chroma", type=float, default=1.0,
                         help="[RAW] colour-speckle reduction strength (0 = off)")
+        sp.add_argument("--nr-method", choices=["pyramid", "nlm"], default="pyramid",
+                        help="[RAW] pyramid (quick) or nlm: non-local means for brightness (slower, cleaner at high ISO)")
         sp.add_argument("--video-crf", type=int, default=16,
                         help="[VIDEO] H.264 quality for MP4/MOV output (lower = better, 16 is near-lossless)")
         sp.add_argument("--video-q", type=int, default=2,

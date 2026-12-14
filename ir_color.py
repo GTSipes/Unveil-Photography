@@ -62,12 +62,34 @@ IMAGE_EXTS = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 RAW_HEADROOM = 4.0          # Develop renders RAW photos 2 stops darker, so nothing above white is lost
 
 
-def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot", headroom=1.0):
+def clean_raw_frame(fr, hotpixel_map=None):
+    """Hot-pixel repair (the map's permanent and intermittent photosites) and the
+    impulse clamp, on an open RawFrame. Returns how many photosites were repaired."""
+    import ir_hotpixel_fix as H
+    if not fr.bayer:
+        return 0
+    mask = np.zeros(fr.mosaic.shape, bool)
+    if hotpixel_map and Path(hotpixel_map).is_file():
+        maps, _ = H.load_map(hotpixel_map)
+        m = maps.get(fr.key)
+        if m is not None and m.shape == fr.mosaic.shape:
+            mask |= m
+        im = maps.get(fr.key + H.INTERMITTENT)
+        if im is not None and im.shape == fr.mosaic.shape:
+            mask |= H.intermittent_raw(fr, im & ~mask)
+    H.repair_raw(fr, mask)
+    H.clamp_impulses(fr.mosaic)
+    return int(mask.sum())
+
+
+def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot", headroom=1.0, denoise=True):
     """Load a photo for colour work. Returns (image as uint16 or uint8 RGB, info).
     RAW files (NEF/DNG/CR3...) are cleaned with the hot-pixel map first and rendered
     at 16 bits, exactly as the Clean tab's TIFF output - or, with headroom > 1, that
     many times darker so colours white balance pushes above white survive for the
-    tone curve (info["headroom"]; build_steps brings the brightness back)."""
+    tone curve (info["headroom"]; build_steps brings the brightness back).
+    denoise=False: RAW files without noise reduction (for stacking: averaging the
+    frames does it better, and noise reduction first would blur what they add)."""
     path = Path(path)
     import ir_hotpixel_fix as H
     info = {"path": str(path), "name": path.name}
@@ -75,18 +97,7 @@ def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot", headroom=1.0
         fr = H.RawFrame(path)
         try:
             if fr.bayer:
-                mask = np.zeros(fr.mosaic.shape, bool)
-                if hotpixel_map and Path(hotpixel_map).is_file():
-                    maps, _ = H.load_map(hotpixel_map)
-                    m = maps.get(fr.key)
-                    if m is not None and m.shape == fr.mosaic.shape:
-                        mask |= m
-                    im = maps.get(fr.key + H.INTERMITTENT)
-                    if im is not None and im.shape == fr.mosaic.shape:
-                        mask |= H.intermittent_raw(fr, im & ~mask)
-                H.repair_raw(fr, mask)
-                H.clamp_impulses(fr.mosaic)
-                info["repaired"] = int(mask.sum())
+                info["repaired"] = clean_raw_frame(fr, hotpixel_map)
             wb = H.resolve_wb(fr.raw, H.parse_raw_wb(raw_wb))
             out = H.render_bayer(fr.raw, 16, wb=wb, headroom=headroom)
             info["headroom"] = float(headroom)
@@ -97,7 +108,8 @@ def load_photo(path, hotpixel_map=None, log=None, raw_wb="as-shot", headroom=1.0
         b = 10
         if min(out.shape[:2]) > 4 * b:
             out = np.ascontiguousarray(out[b:-b, b:-b])
-        out = H.denoise(out, 1.0, 1.0)
+        if denoise:
+            out = H.denoise(out, 1.0, 1.0)
         info["kind"] = "raw"
         return out, info
     img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED | cv2.IMREAD_ANYDEPTH | cv2.IMREAD_ANYCOLOR)
@@ -153,7 +165,12 @@ def orient(img, o):
 
 
 def to_u16(img):
-    """Float RGB (0-1) -> uint16, rounded, in bands on a few threads (no big temporaries)."""
+    """Float RGB (0-1) -> uint16, rounded, in bands on a few threads (no big temporaries).
+    uint16 comes back as it is; uint8 is scaled up."""
+    if isinstance(img, np.ndarray) and img.dtype == np.uint16:
+        return img
+    if isinstance(img, np.ndarray) and img.dtype == np.uint8:
+        return img.astype(np.uint16) * 257
     img = np.asarray(img, np.float32)
     out = np.empty(img.shape, np.uint16)
     h = img.shape[0]
@@ -1464,7 +1481,10 @@ def save_result(path, img, src_path=None, quality=95):
         data = to_u16(img)
         ok = cv2.imwrite(str(tmp), cv2.cvtColor(data, cv2.COLOR_RGB2BGR))
     else:
-        data = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
+        if img.dtype == np.uint16:
+            data = ((img.astype(np.uint32) + 128) // 257).astype(np.uint8)
+        else:
+            data = (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
         ok = cv2.imwrite(str(tmp), cv2.cvtColor(data, cv2.COLOR_RGB2BGR),
                          [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     if not ok:

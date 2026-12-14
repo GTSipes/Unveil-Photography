@@ -18,6 +18,25 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.6
+  - Combine tab > Night burst: several hand-held RAW shots of one scene, taken one
+    after another at the same settings, become one cleaner photo. They are lined up
+    on the sharpest shot (to about a tenth of a pixel) and averaged, so noise falls
+    about as the square root of the number of shots without the smoothing of noise
+    reduction. Moving people, cars and leaves come from the sharpest shot instead of
+    ghosting; a shot of something else is left out.
+    Size: Same size, 1.5x or 2x larger. The larger sizes place every red, green and
+    blue photosite of every shot on a finer grid where the hand shake put it
+    ("drizzle", as used for Hubble and phone night modes): real detail, nothing
+    invented, no AI. Best with 8-16 shots; with few shots the colour comes from the
+    same-size merge.
+  - Noise reduction "High quality (slower)" (Clean tab, and after a night burst):
+    non-local means for brightness. Cleaner than Normal at high ISO and keeps fine
+    texture; about 5x slower.
+  - Night-sky stacking: frames are no longer noise-reduced before stacking (the
+    averaging does that better); the stack gets light noise reduction at the end.
+  - Very large results are noise-reduced in overlapping bands (memory stays modest).
+
 New in 1.5.5
   - Develop is quicker: the preview is worked out on several cores at once (in
     bands, as saving already was), and the per-pixel colour steps behind many

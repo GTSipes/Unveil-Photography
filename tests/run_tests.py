@@ -1764,6 +1764,64 @@ def _():
         app.processEvents()
 
 
+@check("combine tab: night burst section merges and saves; settings remembered (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+    from unveil import combine as CBm
+    import ir_hotpixel_fix as Hm
+    d = TMP / "burst_tab"
+    d.mkdir(exist_ok=True)
+    files = []
+    for i in range(3):
+        f = d / f"DSC_90{i}.NEF"
+        f.write_bytes(b"not really a raw file")
+        files.append(str(f))
+    out = d / "burst_out.tif"
+    seen = {}
+
+    def fake_run(paths, mp=None, size=1.0, noise="Normal", raw_wb="as-shot", sharpen=True, motion=True,
+                 progress=None, stop=None):
+        seen.update(paths=list(paths), size=size, noise=noise, motion=motion, sharpen=sharpen)
+        if progress:
+            progress(0.5)
+        return (scene(300, 200, 3).astype(np.uint16) * 257), ["Merged 3 of 3 shots"]
+    w = MainWindow()
+    real_save, real_run, real_raw = QtWidgets.QFileDialog.getSaveFileName, CBm.burst_run, Hm.is_raw
+    try:
+        cb = w.combine
+        CBm.burst_run = fake_run
+        Hm.is_raw = lambda p: True
+        QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(out), ""))
+        cb.burst_list.clear()
+        for f in files:
+            cb.burst_list.addItem(f)
+        cb.burst_size.setCurrentText("2 x larger (most detail, big files)")
+        cb.burst_noise.setCurrentText("High quality (slower)")
+        cb.run_burst()
+        t = time.time()
+        while cb.busy and time.time() - t < 30:
+            app.processEvents()
+            time.sleep(0.02)
+        assert out.is_file(), cb.burst_notes.text()
+        assert seen["size"] == 2.0 and seen["noise"] == "High quality (slower)" and len(seen["paths"]) == 3, seen
+        st = core.load_state().get("combine", {})
+        assert st.get("burst_size", "").startswith("2 x") and len(st.get("burst", [])) == 3, st
+    finally:
+        QtWidgets.QFileDialog.getSaveFileName = real_save
+        CBm.burst_run, Hm.is_raw = real_run, real_raw
+        w.combine.burst_list.clear()
+        w.combine._remember()
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return "saved; size and noise choices passed on"
+
+
 @check("night sky: dark and flat frames remove warm pixels, amp glow and vignetting")
 def _():
     import ir_astro as AS
@@ -2195,6 +2253,165 @@ def _():
             worst, name = d, pr["name"]
     assert worst < 2e-3, (name, worst)
     return f"{len(C.BUILTIN_PRESETS)} looks, largest difference {worst:.1e} ({name[:40]})"
+
+
+def _burst_scene(W, H, seed=0):
+    """Fine-detail test scene at high resolution: bars, a frequency sweep, text, lights."""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+    base = np.full((H, W, 3), 0.15, np.float32)
+    cx, cy = W * 0.25, H * 0.5
+    r2 = (x - cx) ** 2 + (y - cy) ** 2
+    zp = 0.5 + 0.5 * np.cos(r2 * np.pi / (W * 0.9))
+    base = np.where((r2 < (W * 0.22) ** 2)[..., None], (0.1 + 0.6 * zp)[..., None], base)
+    for i, p in enumerate((24, 16, 12, 9, 7)):
+        x0 = int(W * 0.55) + i * int(W * 0.08)
+        sl = (slice(int(H * 0.1), int(H * 0.45)), slice(x0, x0 + int(W * 0.06)))
+        base[sl] = (0.1 + 0.7 * ((x[sl] // (p / 2)) % 2))[..., None] * np.array([1, 0.9, 0.7], np.float32)
+    t8 = np.zeros((H, W), np.uint8)
+    for i in range(5):
+        cv2.putText(t8, "UNVEIL night 1234", (int(W * 0.5), int(H * (0.58 + 0.08 * i))), cv2.FONT_HERSHEY_SIMPLEX,
+                    W / 2400 * (1 + 0.25 * i), 255, max(1, W // 800), cv2.LINE_AA)
+    a = (t8.astype(np.float32) / 255)[..., None]
+    base = base * (1 - a) + a * np.array([0.9, 0.85, 0.6], np.float32)
+    for _ in range(30):
+        cv2.circle(base, (int(rng.random() * W * 0.45 + W * 0.03), int(rng.random() * H * 0.25 + H * 0.72)),
+                   int(rng.random() * W / 80 + 2), (rng.random(3) * 0.9).tolist(), -1, cv2.LINE_AA)
+    return base
+
+
+def _burst_render(truth, Hm, sw, sh, scale=1.0, OS=4, blur=0.5):
+    """What a sensor of sw x sh (scaled) sees of `truth` (OS x finer) through Hm (ref -> frame)."""
+    S_out = np.array([[1 / scale, 0, 0.5 / scale - 0.5], [0, 1 / scale, 0.5 / scale - 0.5], [0, 0, 1]])
+    S_tr = np.array([[OS, 0, 0.5 * OS - 0.5], [0, OS, 0.5 * OS - 0.5], [0, 0, 1]])
+    ss = max(1, int(round(OS / scale)))
+    W_, H_ = int(round(sw * scale)) * ss, int(round(sh * scale)) * ss
+    S_ss = np.array([[1 / ss, 0, 0.5 / ss - 0.5], [0, 1 / ss, 0.5 / ss - 0.5], [0, 0, 1]])
+    M = S_tr @ np.linalg.inv(Hm) @ S_out @ S_ss
+    img = cv2.warpPerspective(truth, M, (W_, H_), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_REFLECT)
+    img = cv2.resize(img, (W_ // ss, H_ // ss), interpolation=cv2.INTER_AREA)
+    return cv2.GaussianBlur(img, (0, 0), blur * scale)
+
+
+def _burst(n, sw=480, sh=320, level=0.08, seed=1, mover=False):
+    import ir_burst as IB
+    rng = np.random.default_rng(seed)
+    truth = _burst_scene(sw * 4, sh * 4, seed)
+    frames, Hs = [], []
+    for k in range(n):
+        a = np.radians(rng.uniform(-0.3, 0.3)) if k else 0.0
+        dx, dy = rng.uniform(-2.5, 2.5, 2) if k else (0.0, 0.0)
+        c, s_ = np.cos(a), np.sin(a)
+        cx, cy = sw / 2, sh / 2
+        Hm = np.array([[c, -s_, cx - c * cx + s_ * cy + dx], [s_, c, cy - s_ * cx - c * cy + dy], [0, 0, 1]])
+        img = _burst_render(truth, Hm, sw, sh)
+        if mover and k:
+            x0 = int(sw * 0.1 + k * 9)
+            cv2.rectangle(img, (x0, int(sh * 0.1)), (x0 + 24, int(sh * 0.1) + 24), (0.9, 0.9, 0.9), -1)
+        m = np.empty((sh, sw), np.float32)
+        m[0::2, 0::2], m[0::2, 1::2], m[1::2, 0::2], m[1::2, 1::2] = (img[0::2, 0::2, 0], img[0::2, 1::2, 1],
+                                                                      img[1::2, 0::2, 1], img[1::2, 1::2, 2])
+        m *= level
+        g = 7.5 / 4095
+        e = rng.poisson(np.maximum(m, 0) / g) * g + rng.normal(0, 3.5 / 4095, m.shape)
+        u16 = (np.clip(np.round(np.clip(e, 0, 1) * 4095) * 16, 0, 65535)).astype(np.uint16)
+        frames.append(IB.Frame.from_mosaic(u16, "RGGB", f"f{k}"))
+        Hs.append(Hm)
+    return truth, frames, Hs
+
+
+@check("night burst: frames lined up to a tenth of a pixel, noise falls with more shots, 2x adds real detail")
+def _():
+    import ir_burst as IB
+    sw, sh, level = 480, 320, 0.08
+    truth, frames, Hs = _burst(8, sw, sh, level)
+    ref_t = IB._tone(frames[0].grey, frames[0].level)
+    pts = np.array([[40, 40, 1], [sw - 40, 40, 1], [sw / 2, sh / 2, 1], [40, sh - 40, 1], [sw - 40, sh - 40, 1]]).T
+    worst = 0.0
+    for k in range(1, 8):
+        Hh, cc = IB.align(ref_t, IB._tone(frames[k].grey, frames[k].level))
+        assert Hh is not None, cc
+        a = IB._to_full(Hh) @ pts
+        b = Hs[k] @ pts
+        worst = max(worst, float(np.abs(a[:2] / a[2] - b[:2] / b[2]).max()))
+    assert worst < 0.2, worst
+
+    def psnr(a, t, b):
+        a, t = a[b:-b, b:-b], t[b:-b, b:-b]
+        return 10 * np.log10(t.max() ** 2 / np.mean((a - t) ** 2))
+
+    def run(fr, size):
+        cam, notes = IB.merge_frames(fr, size, finish=False)
+        ri = int(notes[0].split(": ")[1][1:])
+        return cam, _burst_render(truth, Hs[ri], sw, sh, size) * level
+    single = psnr(frames[0].demosaic(), _burst_render(truth, Hs[0], sw, sh) * level, 16)
+    m2 = psnr(*run(frames[:2], 1.0), 16)
+    m8 = psnr(*run(frames, 1.0), 16)
+    assert m2 > single + 1.0 and m8 > m2 + 2.0, (single, m2, m8)
+    cam2, t2 = run(frames, 2.0)
+    m1, _ = IB.merge_frames(frames, 1.0, finish=False)
+    up = cv2.resize(m1, (t2.shape[1], t2.shape[0]), interpolation=cv2.INTER_CUBIC)
+    dz, enl = psnr(cam2, t2, 32), psnr(up, t2, 32)
+    assert cam2.shape[:2] == (2 * sh, 2 * sw) and dz > enl + 0.2, (dz, enl)
+    return (f"line-up within {worst:.2f} px; vs a clean scene: 1 shot {single:.1f} dB, 2 shots {m2:.1f}, "
+            f"8 shots {m8:.1f}; 2x drizzle {dz:.1f} dB against {enl:.1f} for the same-size merge enlarged")
+
+
+@check("night burst: moving things don't ghost, a shot of another scene is left out, a finished photo comes out")
+def _():
+    import ir_burst as IB
+    sw, sh = 480, 320
+    truth, frames, Hs = _burst(6, sw, sh, mover=True)
+    band = (slice(int(sh * 0.08), int(sh * 0.1) + 30), slice(int(sw * 0.1), int(sw * 0.1) + 6 * 9 + 30))
+    errs = {}
+    for motion in (False, True):
+        cam, notes = IB.merge_frames(frames, 1.0, motion=motion, finish=False)
+        ri = int(notes[0].split(": ")[1][1:])
+        errs[motion] = float(np.abs(cam[band] - frames[ri].demosaic()[band]).mean())
+    assert errs[True] < 0.5 * errs[False], errs
+    # a frame of something else entirely is left out, not merged
+    other = IB.Frame.from_mosaic((np.random.default_rng(9).random((sh, sw)) * 3000).astype(np.uint16), "RGGB", "junk")
+
+    class Info:                                    # colour fields of a typical camera (no matrix)
+        camera_whitebalance = np.array([2.0, 1.0, 1.5, 1.0])
+        daylight_whitebalance = np.array([2.0, 1.0, 1.5, 1.0])
+        rgb_xyz_matrix = np.zeros((4, 3))
+
+        class sizes:
+            flip = 0
+    for f in frames:
+        f.info = Info()
+    out, notes = IB.merge_frames(frames[:3] + [other], 1.5, noise="Light")
+    assert any("junk: left out" in n for n in notes), notes
+    assert out.dtype == np.uint16 and out.shape[2] == 3 and abs(out.shape[1] - 1.5 * sw + 30) <= 2, out.shape
+    return f"ghosting {errs[False]:.4f} -> {errs[True]:.4f} away from the sharpest shot; finished {out.shape[1]}x{out.shape[0]}"
+
+
+@check("noise: 'High quality' option (non-local means) is passed to cleaning and cleans better; big images in bands")
+def _():
+    import ir_hotpixel_fix as H
+    from unveil import cleaner_logic as L
+    s = dict(L.DEFAULTS, input="in", output="out", map="m.npz", noise="High quality (slower)")
+    a = L.build_args(s)
+    argv = a if isinstance(a, list) else None
+    if argv is not None:
+        assert "--nr-method" in argv and argv[argv.index("--nr-method") + 1] == "nlm", argv
+    else:                                          # parsed options
+        assert a.nr_method == "nlm", a
+        assert L.build_args(dict(s, noise="Normal")).nr_method == "pyramid"
+    clean = cv2.GaussianBlur(scene(400, 300, 5).astype(np.float32) / 255, (0, 0), 2.5)
+    noisy = np.clip(clean + np.random.default_rng(1).normal(0, 0.05, clean.shape), 0, 1)
+    u = (noisy * 65535).astype(np.uint16)
+
+    def err(x):
+        return float(np.sqrt(np.mean((x.astype(np.float32) / 65535 - clean) ** 2)))
+    e0, e1, e2 = err(u), err(H.denoise(u, 1.0, 1.0)), err(H.denoise_hq(u, 1.0, 1.0))
+    assert e2 < e0 * 0.85 and e2 < e1, (e0, e1, e2)
+    tall = (np.random.default_rng(2).random((2000, 300, 3)) * 65535).astype(np.uint16)
+    f = lambda z: cv2.GaussianBlur(z, (0, 0), 2)     # noqa: E731
+    assert np.array_equal(H.in_bands(f, tall, rows=600), f(tall))
+    return f"error {e0:.4f} -> {e1:.4f} (Normal) / {e2:.4f} (High quality)"
 
 
 @check("hot-pixel engine: fingerprint and cleaning history")

@@ -17,6 +17,11 @@ try:
     from ir_astro import METHODS
 except ImportError:                                  # pragma: no cover
     METHODS = {"Average, outliers removed (satellites, planes)": "sigma"}
+try:
+    from ir_burst import NOISE as BURST_NOISE, SIZES as BURST_SIZES
+except ImportError:                                  # pragma: no cover
+    BURST_SIZES = {"Same size": 1.0}
+    BURST_NOISE = {"Normal": None}
 from .widgets import Bridge, PhotoCanvas, Section, accent, button, hint, np_to_qimage, scroll_panel
 
 Qt = QtCore.Qt
@@ -120,6 +125,45 @@ class CombineTab(QtWidgets.QWidget):
         s.row(self.stack_notes)
         panel.addWidget(s)
         self._stop_stack = False
+
+        # ---- night burst
+        s = Section("Night burst (hand-held shots of one scene)", key="combine:burst")
+        s.row(hint("Several RAW shots of the same scene taken one after another at the same settings (4-16 is "
+                   "best; hand-held is fine - the small shifts between shots are what the larger sizes use). "
+                   "They are lined up and averaged: noise drops about as the square root of the number of "
+                   "shots, without the smoothing of noise reduction. Moving people, cars and leaves are kept "
+                   "from the sharpest shot instead of ghosting. The larger sizes place every photosite of "
+                   "every shot on a finer grid (drizzle) - real detail, nothing invented."))
+        self.burst_list = QtWidgets.QListWidget()
+        self.burst_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.burst_list.setMinimumHeight(110)
+        for f in st.get("burst", []):
+            self.burst_list.addItem(f)
+        s.row(self.burst_list)
+        s.row(button("Add photos...", self._burst_add), button("Remove", self._burst_remove),
+              button("Clear", self._burst_clear), None)
+        self.burst_size = QtWidgets.QComboBox()
+        self.burst_size.addItems(list(BURST_SIZES))
+        self.burst_size.setCurrentText(st.get("burst_size", next(iter(BURST_SIZES))))
+        s.row(QtWidgets.QLabel("Size"), self.burst_size)
+        self.burst_noise = QtWidgets.QComboBox()
+        self.burst_noise.addItems(list(BURST_NOISE))
+        self.burst_noise.setCurrentText(st.get("burst_noise", "Light"))
+        s.row(QtWidgets.QLabel("Noise reduction after"), self.burst_noise)
+        self.burst_motion = QtWidgets.QCheckBox("Keep moving things from the sharpest shot (no ghosts)")
+        self.burst_motion.setChecked(st.get("burst_motion", True))
+        s.row(self.burst_motion)
+        self.burst_sharpen = QtWidgets.QCheckBox("Sharpen the larger sizes a little")
+        self.burst_sharpen.setChecked(st.get("burst_sharpen", True))
+        s.row(self.burst_sharpen)
+        self.burst_btn = accent(button("Merge and save...", self.run_burst))
+        self.burst_stop = button("Stop", self._burst_cancel)
+        self.burst_stop.setEnabled(False)
+        s.row(self.burst_btn, self.burst_stop, None)
+        self.burst_notes = hint("")
+        s.row(self.burst_notes)
+        panel.addWidget(s)
+        self._stop_burst = False
 
         # ---- HDR and panorama
         self.multi = {}
@@ -333,6 +377,91 @@ class CombineTab(QtWidgets.QWidget):
                 self.bridge.message.emit("stack_error", e)
         threading.Thread(target=work, daemon=True).start()
 
+    # ---- night burst
+    def _burst_files(self):
+        return [self.burst_list.item(i).text() for i in range(self.burst_list.count())]
+
+    def _burst_add(self):
+        files = self._burst_files()
+        start = files[-1] if files else (core.load_settings().get("input") or "")
+        exts = " ".join(f"*{e}" for e in sorted(core.RAW_EXTS)) if hasattr(core, "RAW_EXTS") else \
+            "*.nef *.NEF *.dng *.DNG *.cr2 *.CR2 *.cr3 *.CR3 *.arw *.ARW *.orf *.ORF *.rw2 *.RW2 *.raf *.RAF"
+        got, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Night burst: RAW shots of one scene", start,
+                                                        f"RAW photos ({exts})")
+        for f in got:
+            if f not in files:
+                self.burst_list.addItem(f)
+        self._remember()
+
+    def _burst_remove(self):
+        for it in self.burst_list.selectedItems():
+            self.burst_list.takeItem(self.burst_list.row(it))
+        self._remember()
+
+    def _burst_clear(self):
+        self.burst_list.clear()
+        self._remember()
+
+    def _burst_cancel(self):
+        self._stop_burst = True
+        self.status.emit("Stopping the burst merge...")
+
+    def run_burst(self):
+        if self.busy:
+            return
+        files = [f for f in self._burst_files() if Path(f).is_file()]
+        if len(files) < 2:
+            QtWidgets.QMessageBox.information(self, "Night burst", "Add at least two RAW shots of the same scene.")
+            return
+        import ir_hotpixel_fix as H
+        if not all(H.is_raw(Path(f)) for f in files):
+            QtWidgets.QMessageBox.information(self, "Night burst", "Night burst needs the RAW files (NEF, DNG...) - "
+                                              "the merge works on the sensor's own photosites.")
+            return
+        size = BURST_SIZES.get(self.burst_size.currentText(), 1.0)
+        first = Path(files[0])
+        o = core.load_settings().get("output")
+        d = Path(o) / "Combine" if o else first.parent
+        tag = f"_burst{len(files)}" + (f"_x{size:g}" if size > 1 else "")
+        out, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save the merged photo", str(d / f"{first.stem}{tag}.tif"),
+                                                       "TIFF (16-bit) (*.tif);;PNG (16-bit) (*.png);;JPEG (*.jpg)")
+        if not out:
+            return
+        if any(Path(out).resolve() == Path(p).resolve() for p in files):
+            QtWidgets.QMessageBox.critical(self, "Night burst", "Choose a new name - originals are never overwritten.")
+            return
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        self._remember()
+        self.busy, self._stop_burst = True, False
+        self.burst_btn.setEnabled(False)
+        self.burst_stop.setEnabled(True)
+        mp = core.load_settings().get("map")
+        mp = mp if mp and Path(mp).is_file() else None
+        raw_wb = core.load_settings().get("raw_wb", "as-shot")
+        try:
+            raw_wb = core.L.RAW_WB_CHOICES.get(raw_wb, "as-shot")
+        except Exception:
+            raw_wb = "as-shot"
+        noise = self.burst_noise.currentText()
+        motion, sharpen = self.burst_motion.isChecked(), self.burst_sharpen.isChecked()
+        self.status.emit(f"Merging {len(files)} shots...")
+
+        def prog(f):
+            self.bridge.message.emit("burst_progress", f)
+
+        def work():
+            t0 = time.time()
+            try:
+                img, notes = CB.burst_run(files, mp, size, noise, raw_wb, sharpen, motion, progress=prog,
+                                          stop=lambda: self._stop_burst)
+                C.save_result(out, img, files[0])
+                self.bridge.message.emit("burst_done", (img, notes, out, time.time() - t0))
+            except Exception as e:
+                if str(e) != "stopped":
+                    core.alog(f"Night burst failed: {e}", "error", exc=True)
+                self.bridge.message.emit("burst_error", e)
+        threading.Thread(target=work, daemon=True).start()
+
     def _browse(self, role):
         start = self.edits[role].text() or core.load_settings().get("output") or ""
         exts = " ".join(f"*{e}" for e in sorted(core.PHOTO_EXTS))
@@ -348,6 +477,10 @@ class CombineTab(QtWidgets.QWidget):
             st.update(stack=self._stack_files(), stack_method=self.stack_method.currentText(),
                       stack_align=self.stack_align.isChecked(), stack_darks=self.cal["darks"],
                       stack_flats=self.cal["flats"])
+        if hasattr(self, "burst_list"):
+            st.update(burst=self._burst_files(), burst_size=self.burst_size.currentText(),
+                      burst_noise=self.burst_noise.currentText(), burst_motion=self.burst_motion.isChecked(),
+                      burst_sharpen=self.burst_sharpen.isChecked())
         for key, m in getattr(self, "multi", {}).items():
             st[f"{key}_files"] = self._multi_files(key)
             st[f"{key}_opt"] = m["opt"].isChecked()
@@ -422,6 +555,24 @@ class CombineTab(QtWidgets.QWidget):
             core.alog(f"Combine {key}: saved {out} ({secs:.1f}s): " + "; ".join(notes))
             self.status.emit(f"Saved {Path(out).name} ({secs:.0f} s).")
             return
+        if kind == "burst_progress":
+            self.status.emit(f"Merging the burst... {payload * 100:.0f}%")
+            return
+        if kind in ("burst_done", "burst_error"):
+            self.busy = False
+            self.burst_btn.setEnabled(True)
+            self.burst_stop.setEnabled(False)
+            if kind == "burst_error":
+                msg = "Burst merge stopped." if str(payload) == "stopped" else f"Night burst: {payload}"
+                self.status.emit(msg)
+                self.burst_notes.setText(msg)
+                return
+            img, notes, out, secs = payload
+            self._show(img)
+            self.burst_notes.setText("<br>".join(notes[:14]) + ("<br>..." if len(notes) > 14 else ""))
+            core.alog(f"Night burst: saved {out} ({secs:.1f}s): " + "; ".join(notes))
+            self.status.emit(f"Merged and saved {Path(out).name} ({secs:.0f} s). Open it in Develop to colour it.")
+            return
         if kind == "stack_progress":
             self.status.emit(f"Stacking... {payload * 100:.0f}%")
             return
@@ -458,6 +609,13 @@ class CombineTab(QtWidgets.QWidget):
             self.status.emit(f"Preview ready ({secs:.1f} s).")
 
     def _show(self, img):
+        import cv2
+        import numpy as np
+        if max(img.shape[:2]) > 3000:                  # big results: shown from a smaller copy
+            sc = 3000 / max(img.shape[:2])
+            img = cv2.resize(img, (int(img.shape[1] * sc), int(img.shape[0] * sc)), interpolation=cv2.INTER_AREA)
+        if img.dtype == np.uint16:
+            img = img.astype(np.float32) / 65535.0
         rgb = (img.clip(0, 1) * 255 + 0.5).astype("uint8")
         self.canvas.size_img = None
         qi = np_to_qimage(rgb)
