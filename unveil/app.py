@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import threading
 import time
 from pathlib import Path
@@ -11,7 +10,6 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
 from . import core
-from .widgets import apply_dark_theme
 
 Qt = QtCore.Qt
 
@@ -56,27 +54,7 @@ class ScrollTabs(QtWidgets.QTabWidget):
         return w.widget() if isinstance(w, QtWidgets.QScrollArea) and w in self._area.values() else w
 
 
-def _server_name():
-    """One Unveil per user: a second start hands its photo/folder to the first."""
-    import getpass
-    try:
-        user = getpass.getuser()
-    except Exception:
-        user = "user"
-    return "Unveil-" + re.sub(r"[^A-Za-z0-9_.-]", "_", user)
-
-
-def forward_to_running(paths):
-    """If Unveil is already running, give it these paths and return True."""
-    sock = QtNetwork.QLocalSocket()
-    sock.connectToServer(_server_name())
-    if not sock.waitForConnected(1000):
-        return False
-    sock.write(json.dumps({"paths": [str(p) for p in paths]}).encode("utf-8"))
-    sock.flush()
-    sock.waitForBytesWritten(2000)
-    sock.disconnectFromServer()
-    return True
+from .boot import _server_name, forward_to_running  # noqa: E402,F401  (kept here for older imports)
 
 
 def is_gimp_return(path):
@@ -84,8 +62,9 @@ def is_gimp_return(path):
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self):
+    def __init__(self, progress=None):
         super().__init__()
+        step = progress or (lambda key, text=None: None)       # start-up splash (boot.py)
         self.setWindowTitle(core.APP_NAME)
         self.setAcceptDrops(True)
         for name in ("unveil.ico", "unveil.png", "icon.png"):
@@ -104,11 +83,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs = ScrollTabs()
         self.tabs.setDocumentMode(True)
         self.setCentralWidget(self.tabs)
+        step("Clean")
         self.clean = CleanTab(self)
+        step("Library")
         self.library = LibraryTab(self)
+        step("Review")
         self.review = ReviewTab(self)
+        step("Develop")
         self.develop = DevelopTab(self)
+        step("Combine")
         self.combine = CombineTab(self)
+        step("Settings")
         from .settings_tab import apply_ffmpeg, apply_gpu
         apply_ffmpeg()                      # before any video is opened or cleaned
         apply_gpu()
@@ -131,6 +116,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._upgrade_stop = threading.Event()
         QtCore.QTimer.singleShot(8000, self._upgrade_focus)
 
+        step("gimp")
         # GIMP round trip: heartbeat so the plugin knows we're running; inbox for returned photos
         from . import gimp as G
         self.gimp_inbox = G.Inbox()
@@ -399,24 +385,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 def main(argv=None):
-    argv = list(sys.argv if argv is None else argv)
-    QtWidgets.QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    app = QtWidgets.QApplication(argv)
-    if forward_to_running(argv[1:]):          # already running: hand over and quit (no second log)
-        return 0
-    core.setup_logging()
-    app.setApplicationName(core.APP_NAME)
-    app.setOrganizationName(core.APP_NAME)
-    app.setDesktopFileName("unveil")          # Linux: matches unveil.desktop (taskbar icon, Wayland app id)
-    apply_dark_theme(app)
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Unveil.App")
-        except Exception:
-            pass
-    w = MainWindow()
-    w.show()
-    if argv[1:]:                              # a photo or folder given (e.g. from GIMP or "Open with")
-        w.handle_paths(argv[1:])
-    return app.exec()
+    """Start Unveil (with the start-up splash; see boot.py)."""
+    from .boot import main as boot_main
+    return boot_main(argv)

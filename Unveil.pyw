@@ -25,7 +25,7 @@ except ImportError:
         print(msg)
     sys.exit(1)
 
-from unveil.app import main  # noqa: E402
+from unveil.boot import main  # noqa: E402  (shows the splash, then loads the rest)
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -18,6 +18,12 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.6.3
+  - A start-up window appears as soon as Unveil is launched, with a progress bar
+    and a line saying what is loading (numpy and OpenCV, the cleaning engine, the
+    colour engine, each tab, the GIMP link). It closes when the main window opens.
+    How long each part took is written to the log.
+
 New in 1.6.2
   - Library tab: right-click a selection of photos to set the filter for all of
     them at once (Hoya R72 / 720nm, Full spectrum, ...). The filter also sets the

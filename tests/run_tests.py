@@ -2042,6 +2042,52 @@ def _():
     return "3 photos tagged 720nm in one go; mixed selection flagged; untag works"
 
 
+@check("start-up: splash shows first, steps through loading, then closes on the window (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    import subprocess
+    # importing the splash module must not load the heavy parts (so it can appear before them)
+    code = ("import sys; sys.path.insert(0, r'%s'); import unveil.boot; "
+            "print(sorted(m for m in ('numpy', 'cv2', 'ir_color', 'ir_hotpixel_fix', 'unveil.core') "
+            "if m in sys.modules))") % HERE.parent
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and out.stdout.strip() == "[]", out.stdout + out.stderr
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil import boot
+    from unveil import core
+    from unveil.app import MainWindow
+    assert boot.version() == core.VERSION
+    sp = boot.Splash()
+    sp.show()
+    seen, values = [], []
+
+    def step(key, text=None):
+        seen.append(key)
+        sp.step(key, text)
+        values.append(sp.bar.value())
+    for k in ("numpy", "engine", "color", "tools", "settings"):
+        step(k)
+    w = MainWindow(progress=step)
+    try:
+        step("window")
+        assert "Opening the window" in sp.what.text()
+        sp.finish(w)
+        app.processEvents()
+        keys = [k for k, _, _ in boot.STEPS]
+        assert seen == keys, f"steps out of order or missing: {seen}"
+        assert values == sorted(values) and values[0] == 0 and values[-1] < 1000, values
+        assert sp.closed
+        summary = sp.summary()
+    finally:
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return f"{len(seen)} steps; {summary[-40:]}"
+
+
 @check("every built-in look copes with black, white, flat, dark and tiny photos")
 def _():
     import warnings
