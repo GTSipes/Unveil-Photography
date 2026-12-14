@@ -106,12 +106,9 @@ class LibraryTab(QtWidgets.QWidget):
         lay.addWidget(self.count_lbl)
 
         split = QtWidgets.QSplitter(Qt.Horizontal)
-        self.fs = QtWidgets.QFileSystemModel(self)
-        self.fs.setFilter(QtCore.QDir.AllDirs | QtCore.QDir.NoDotAndDotDot)
         self.tree = QtWidgets.QTreeView()
-        self.tree.setModel(self.fs)
-        for c in (1, 2, 3):
-            self.tree.hideColumn(c)
+        self.fs = None
+        self._new_fs_model()
         self.tree.setHeaderHidden(True)
         self.tree.clicked.connect(lambda ix: self.open_folder(self.fs.filePath(ix)))
         split.addWidget(self.tree)
@@ -272,6 +269,67 @@ class LibraryTab(QtWidgets.QWidget):
         self.tree.setRootIndex(ix)
         core.save_state({"library_root": str(root)})
 
+    def _new_fs_model(self):
+        """A fresh folder model for the tree (the old one's cache can miss folders
+        made by a copy from a card, especially on Windows and network drives)."""
+        old = self.fs
+        self.fs = QtWidgets.QFileSystemModel(self)
+        self.fs.setFilter(QtCore.QDir.AllDirs | QtCore.QDir.NoDotAndDotDot)
+        self.tree.setModel(self.fs)
+        for c in (1, 2, 3):
+            self.tree.hideColumn(c)
+        if old is not None:
+            old.deleteLater()
+
+    def _expanded_folders(self):
+        """Paths of the folders open in the tree now, so a refresh can open them again."""
+        out, todo = [], [self.tree.rootIndex()]
+        while todo:
+            ix = todo.pop()
+            for r in range(self.fs.rowCount(ix)):
+                ch = self.fs.index(r, 0, ix)
+                if self.tree.isExpanded(ch):
+                    out.append(self.fs.filePath(ch))
+                    todo.append(ch)
+        return out
+
+    def refresh_folders(self, select=None):
+        """Re-read the folder tree from disk (new folders appear, deleted ones go),
+        keep the open folders open and show `select` (or the current folder)."""
+        expanded = self._expanded_folders() if self.fs is not None else []
+        root = self.root_edit.text().strip()
+        self._new_fs_model()
+        if root:
+            self.tree.setRootIndex(self.fs.setRootPath(root))
+        for f in expanded:
+            if Path(f).is_dir():
+                self._reveal(f, expand=True)
+        target = select or self.folder
+        if target and Path(target).is_dir():
+            self._reveal(target)
+
+    def _reveal(self, folder, expand=False):
+        ix = self.fs.index(str(folder))
+        if not ix.isValid():
+            return False
+        p = ix.parent()
+        while p.isValid():
+            self.tree.expand(p)
+            p = p.parent()
+        if expand:
+            self.tree.expand(ix)
+        else:
+            self.tree.setCurrentIndex(ix)
+            self.tree.scrollTo(ix)
+        return True
+
+    def _inside_root(self, folder):
+        try:
+            Path(folder).resolve().relative_to(Path(self.root_edit.text()).resolve())
+            return True
+        except (ValueError, OSError):
+            return False
+
     def open_folder(self, folder):
         if self.folder is not None and Path(folder) != self.folder and self.sim:
             self.sim, self.sim_groups = {}, []
@@ -282,10 +340,7 @@ class LibraryTab(QtWidgets.QWidget):
                 self.show_box.setCurrentIndex(0)
         self.folder = Path(folder)
         core.save_state({"library_folder": str(folder)})
-        ix = self.fs.index(str(folder))
-        if ix.isValid():
-            self.tree.setCurrentIndex(ix)
-            self.tree.scrollTo(ix)
+        self._reveal(folder)
         self.load_folder()
 
     def load_folder(self):
@@ -643,7 +698,9 @@ class LibraryTab(QtWidgets.QWidget):
             self._similar_done(*payload)
         elif kind == "import_failed":
             self.importing = 0
-            self.status.emit(f"Import stopped: {payload}")
+            err, done = payload if isinstance(payload, tuple) else (payload, [])
+            self._after_import(sorted({Path(p).parent for p in done}))
+            self.status.emit(f"Import stopped: {err}" + (f" ({len(done)} photos were copied first)" if done else ""))
 
     # ================================================================ tags, ratings, labels
     def _update_items(self, entries):
@@ -1054,13 +1111,14 @@ class LibraryTab(QtWidgets.QWidget):
         self.importing = len(todo)
 
         def work():
+            done = []
             try:
-                done = LB.copy_files(todo, progress=lambda i, n, name: self.bridge.message.emit(
-                    "status", f"Copying {i + 1} of {n} ({name})..."), stop=self.import_stop)
+                LB.copy_files(todo, progress=lambda i, n, name: self.bridge.message.emit(
+                    "status", f"Copying {i + 1} of {n} ({name})..."), stop=self.import_stop, done=done)
                 self.bridge.message.emit("import_done", (done, len(dup)))
             except Exception as e:
                 core.alog(f"Library: import failed: {e}", "error", exc=True)
-                self.bridge.message.emit("import_failed", str(e))
+                self.bridge.message.emit("import_failed", (str(e), list(done)))
         threading.Thread(target=work, daemon=True).start()
 
     def _import_done(self, done, ndup):
@@ -1081,10 +1139,22 @@ class LibraryTab(QtWidgets.QWidget):
                 msg += " Added to the Clean queue."
             else:
                 msg += " (Set the Clean output folder to queue them.)"
-        self.status.emit(msg)
         folders = sorted({p.parent for p in done})
+        self._after_import(folders)
+        self.status.emit(msg)
+
+    def _after_import(self, folders):
+        """Show the folders the import made or added to: re-read the tree from disk
+        and open the first one (also after an import that stopped part-way)."""
+        if folders and not self._inside_root(folders[0]):
+            # imported outside the library folder: show the import folder's parent instead
+            dest = Path(getattr(self, "_import_opts", (folders[0].parent,))[0])
+            self.set_root(dest.parent if dest.parent != dest else dest)
+        self.refresh_folders(select=folders[0] if folders else None)
         if folders:
             self.open_folder(folders[0])
+        elif self.folder:
+            self.load_folder()
 
 
 class BatchDialog(QtWidgets.QDialog):

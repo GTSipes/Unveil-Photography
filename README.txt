@@ -18,6 +18,13 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.6.1
+  - Library tab: after "Import from card...", the folder list on the left is read
+    again from disk, so new camera folders (e.g. 106NCD90) appear right away, open
+    and selected, with the folders you had open kept open. This also happens if an
+    import stops part-way. If you import outside the Library folder, the Library
+    folder moves up to the import folder's parent so the new photos can be seen.
+
 New in 1.6
   - Combine tab > Night burst: several hand-held RAW shots of one scene, taken one
     after another at the same settings, become one cleaner photo. They are lined up

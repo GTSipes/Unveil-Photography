@@ -344,9 +344,10 @@ def plan_import(sources, dest_root, index_cache=None, progress=None):
     return todo, dup
 
 
-def copy_files(pairs, progress=None, stop=None):
-    """Copy (never move) with size check. Returns [copied destinations]."""
-    done = []
+def copy_files(pairs, progress=None, stop=None, done=None):
+    """Copy (never move) with size check. Returns [copied destinations]; pass a
+    list as `done` to still know what was copied if a later file fails."""
+    done = [] if done is None else done
     for i, (src, dst) in enumerate(pairs):
         if stop is not None and stop.is_set():
             break

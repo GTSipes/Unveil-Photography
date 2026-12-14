@@ -1927,6 +1927,63 @@ def _():
     return f"kept {[n for n, v in rated.items() if v != -1]}"
 
 
+@check("library tab: folder tree shows the new folders after a card import (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil.app import MainWindow
+    root = TMP / "lib_refresh"
+    card = TMP / "lib_refresh_card" / "DCIM" / "105NCD90"
+    for f in (root / "Unprocessed" / "100NCD90", card):
+        f.mkdir(parents=True, exist_ok=True)
+    for i in range(3):
+        cv2.imwrite(str(card / f"DSC_{900 + i}.jpg"), cv2.cvtColor(scene(300, 200, 70 + i), cv2.COLOR_RGB2BGR))
+    w = MainWindow()
+    real = QtWidgets.QMessageBox.question
+    try:
+        lib = w.library
+        lib.set_root(str(root))
+        lib.open_folder(root / "Unprocessed" / "100NCD90")
+        t = time.time()
+        while time.time() - t < 2:                     # let the folder model read the tree first
+            app.processEvents()
+            time.sleep(0.02)
+        QtWidgets.QMessageBox.question = staticmethod(lambda *a, **k: QtWidgets.QMessageBox.Yes)
+        lib._import_opts = (str(root / "Unprocessed"), None, False)
+        from unveil import library as LB
+        todo, dup = LB.plan_import([str(card)], str(root / "Unprocessed"))
+        lib._import_planned(todo, dup)
+        new = root / "Unprocessed" / "105NCD90"
+        t = time.time()
+        while (lib.importing or lib.folder != new) and time.time() - t < 30:
+            app.processEvents()
+            time.sleep(0.02)
+        assert lib.folder == new, f"opened {lib.folder}"
+        ix = lib.fs.index(str(new))
+        assert ix.isValid() and lib.tree.currentIndex() == ix, "new folder not selected in the tree"
+        assert lib.tree.isExpanded(ix.parent()), "parent folder not opened"
+        t = time.time()
+        while len(getattr(lib, "entries", [])) < 3 and time.time() - t < 30:
+            app.processEvents()
+            time.sleep(0.02)
+        assert len(lib.entries) == 3, len(lib.entries)
+        # a folder made behind the tree's back shows up after refresh_folders, open folders stay open
+        extra = root / "Unprocessed" / "106NCD90"
+        extra.mkdir()
+        lib.refresh_folders()
+        assert lib.fs.index(str(extra)).isValid() and lib.folder == new
+        assert lib.tree.isExpanded(lib.fs.index(str(root / "Unprocessed")))
+    finally:
+        QtWidgets.QMessageBox.question = real
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return "105NCD90 shown and opened after import"
+
+
 @check("every built-in look copes with black, white, flat, dark and tiny photos")
 def _():
     import warnings
