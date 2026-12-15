@@ -48,6 +48,7 @@ def _inside(p, folder):
 
 class ReviewTab(QtWidgets.QWidget):
     status = QtCore.Signal(str)
+    notice = QtCore.Signal(str, str, float, bool)   # long work finished: title, text, seconds, warning
     openInDevelop = QtCore.Signal(str)
     sendToGimp = QtCore.Signal(list)
 
@@ -282,6 +283,7 @@ class ReviewTab(QtWidgets.QWidget):
         out = self.out_edit.text().strip() or None
         sub = self.sub_chk.isChecked()
         self.stop.clear()
+        self._scan_t0 = time.time()
         self.scan_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.status.emit("Finding photos...")
@@ -327,6 +329,10 @@ class ReviewTab(QtWidgets.QWidget):
             self.status.emit(msg)
             core.alog("Review: " + msg)
             self.refresh()
+            stopped = self.stop.is_set()
+            self.notice.emit("Blur check stopped" if stopped else "Blur check finished",
+                             msg + ("\nThe flagged photos are in the Review tab." if flagged else ""),
+                             time.time() - getattr(self, "_scan_t0", time.time()), stopped)
         elif kind == "scan_done":
             self.scan_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)

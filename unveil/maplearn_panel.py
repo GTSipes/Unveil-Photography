@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
@@ -26,6 +27,7 @@ def map_path():
 
 class MapLearnSection(Section):
     status = QtCore.Signal(str)
+    notice = QtCore.Signal(str, str, float, bool)   # long work finished: title, text, seconds, warning
 
     def __init__(self, parent=None):
         super().__init__("Hot-pixel map training", key="settings:maplearn", open_=True, parent=parent)
@@ -169,6 +171,7 @@ class MapLearnSection(Section):
             return
         self.stop.clear()
         self.proposal = None
+        self._scan_t0 = time.time()
         self._busy("scan")
         self.report.setPlainText("Looking for new photos...")
         core.alog(f"Map training: scanning {folders}")
@@ -217,6 +220,7 @@ class MapLearnSection(Section):
             self._scan_note = (f"Read {new} new photo{'s' if new != 1 else ''}" +
                                (f", {failed} couldn't be read" if failed else "") +
                                (" (stopped - the rest next time)" if stopped else "") + ".\n\n")
+            self._last_read = self._scan_note.strip()
             self.bar.hide()
         elif kind == "checking":
             self.report.setPlainText(getattr(self, "_scan_note", "") + "Checking the map...")
@@ -229,7 +233,21 @@ class MapLearnSection(Section):
             self._refresh_info()
             core.alog("Map training: " + v["text"].replace("\n", " | ")[:1500])
             self.status.emit("Hot-pixel map checked" + (" - an update is ready" if v.get("ok") else "."))
+            t0, self._scan_t0 = getattr(self, "_scan_t0", None), None
+            if t0 is not None:                              # after reading photos (not a quick re-check)
+                if v.get("ok"):
+                    a = sum(x for x, _ in v["added"].values())
+                    b = sum(y for _, y in v["added"].values())
+                    text = (f"An update is ready: +{b} sometimes-hot" + (f", +{a} always-hot" if a else "") +
+                            " photosites. Open Settings > Hot-pixel map training to apply it.")
+                else:
+                    text = "No changes needed: the map already covers what the photos show."
+                self.notice.emit("Hot-pixel map training finished",
+                                 (getattr(self, "_last_read", "") + "\n" + text).strip(), time.time() - t0, False)
         elif kind == "failed":
+            t0, self._scan_t0 = getattr(self, "_scan_t0", None), None
+            if t0 is not None:
+                self.notice.emit("Hot-pixel map training stopped", f"Stopped by a problem: {v}", time.time() - t0, True)
             self._busy(None)
             self.report.appendPlainText(f"\nStopped by a problem: {v}")
             self._refresh_info()

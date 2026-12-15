@@ -153,6 +153,12 @@ class SettingsTab(QtWidgets.QWidget):
         s.row(self.test_btn, self.test_lbl, label="Self-test")
         lay.addWidget(s)
 
+        from .notify import NotifySection
+        s = Section("Notifications", key="settings:notify")
+        self.notify_box = NotifySection(lambda: getattr(self.main, "notifier", None))
+        s.row(self.notify_box)
+        lay.addWidget(s)
+
         from .maplearn_panel import MapLearnSection
         self.maplearn = MapLearnSection(self)
         self.maplearn.status.connect(self.status)

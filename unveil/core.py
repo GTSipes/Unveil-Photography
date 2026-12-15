@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "Unveil"
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 HERE = Path(__file__).resolve().parent.parent          # the program folder
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))

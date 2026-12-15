@@ -2203,6 +2203,65 @@ def _():
     return f"{n} photosites added through the Settings section, then undone"
 
 
+@check("notifications: long cleaning, blur checks and map training notify; short or switched-off work doesn't (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil import notify as N
+    from unveil.app import MainWindow
+    real = QtWidgets.QSystemTrayIcon.isSystemTrayAvailable
+    QtWidgets.QSystemTrayIcon.isSystemTrayAvailable = staticmethod(lambda: False)   # no real pop-ups in the test
+    real_which = N.shutil.which
+    N.shutil.which = lambda *a, **k: None
+    keep = N.settings()
+    w = MainWindow()
+    try:
+        n = w.notifier
+        N.save_settings(enabled=True, min_secs=30, background_only=False)
+        # cleaning: one set, long enough, with a blur check
+        w.clean._run = {"mode": "fix", "t0": time.time() - 95, "summary": "Finished 40 files in 1 min 35 s.",
+                        "flagged": 3}
+        w.clean._notify_done("fix")
+        assert n.sent and n.sent[-1][0] == "Cleaning finished" and "3 photos flagged" in n.sent[-1][1], n.sent
+        assert n.sent[-1][1].count("1 min 35 s") == 1, n.sent[-1][1]       # the time isn't repeated
+        # too quick, or an estimate: nothing
+        k = len(n.sent)
+        w.clean._run = {"mode": "fix", "t0": time.time() - 5, "summary": "Finished 2 files.", "flagged": None}
+        w.clean._notify_done("fix")
+        w.clean._run = {"mode": "estimate", "t0": time.time() - 500, "summary": "x", "flagged": None}
+        w.clean._notify_done("estimate")
+        assert len(n.sent) == k, n.sent[k:]
+        # a stopped queue warns
+        w.clean._run = {"mode": "queue", "t0": time.time() - 300, "summary": "Queue stopped: 1 set finished.",
+                        "flagged": None}
+        w.clean._notify_done("queue")
+        assert n.sent[-1][0] == "Cleaning stopped" and "took 5 min" in n.sent[-1][1], n.sent[-1]
+        # blur check (Review) and map training send through the same notifier
+        w.review.notice.emit("Blur check finished", "Checked 200 photos: 4 flagged.", 120.0, False)
+        w.settings_tab.maplearn.notice.emit("Hot-pixel map training finished", "No changes needed.", 200.0, False)
+        assert [t for t, _, _ in n.sent[-2:]] == ["Blur check finished", "Hot-pixel map training finished"]
+        # switched off, or "only in the background" with Unveil in front: nothing
+        k = len(n.sent)
+        N.save_settings(enabled=False)
+        w.review.notice.emit("Blur check finished", "x", 500.0, False)
+        N.save_settings(enabled=True, background_only=True)
+        w.isActiveWindow = lambda: True
+        w.review.notice.emit("Blur check finished", "x", 500.0, False)
+        assert len(n.sent) == k, n.sent[k:]
+        assert w.settings_tab.notify_box.on.isChecked() is not None
+    finally:
+        QtWidgets.QSystemTrayIcon.isSystemTrayAvailable = real
+        N.shutil.which = real_which
+        N.save_settings(**keep)
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return f"{len(n.sent)} notifications sent as expected; quick, estimate and switched-off work stayed quiet"
+
+
 @check("every built-in look copes with black, white, flat, dark and tiny photos")
 def _():
     import warnings

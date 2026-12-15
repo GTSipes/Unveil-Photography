@@ -18,6 +18,14 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.6.5
+  - Desktop notifications when long work finishes: cleaning (one set or the queue,
+    with the blur-check result if it ran), Review's blur check, and hot-pixel map
+    training. Clicking the notification brings Unveil to the front, and the taskbar
+    button flashes too. Settings > Notifications: turn them off, set how long work
+    must take before it notifies (default 30 s), only notify when Unveil isn't the
+    window in front, and send a test notification.
+
 New in 1.6.4
   - Settings > Hot-pixel map training: Unveil can keep the hot-pixel map up to date
     from your own RAW photos. "Learn from new photos" reads the photos in the chosen

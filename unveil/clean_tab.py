@@ -46,6 +46,7 @@ class FileList(QtWidgets.QListWidget):
 class CleanTab(QtWidgets.QWidget):
     status = QtCore.Signal(str)
     cleaned = QtCore.Signal(int)          # blur check found this many flagged photos
+    notice = QtCore.Signal(str, str, float, bool)   # long work finished: title, text, seconds, warning
 
     def __init__(self, main):
         super().__init__()
@@ -273,6 +274,8 @@ class CleanTab(QtWidgets.QWidget):
         self.log.appendPlainText(text)
 
     def _set_running(self, on, mode=None):
+        if on:
+            self._run = {"mode": mode, "t0": time.time(), "summary": "", "flagged": None}
         self.mode = mode if on else None
         for b in (self.clean_btn, self.est_btn, self.watch_btn, self.run_q_btn, self.est_q_btn):
             b.setEnabled(not on)
@@ -397,11 +400,15 @@ class CleanTab(QtWidgets.QWidget):
                 elif kind == "watching":
                     self.run_lbl.setText("Watching for new files...")
                 elif kind == "summary":
+                    if getattr(self, "_run", None) is not None:
+                        self._run["summary"] = str(payload)
                     if str(payload).startswith("Queue "):
                         self.set_prefix = ""
                     self.run_lbl.setText(self.set_prefix + str(payload))
                     self.status.emit(str(payload))
                 elif kind == "review":
+                    if getattr(self, "_run", None) is not None:
+                        self._run["flagged"] = int(payload or 0)
                     self.cleaned.emit(int(payload or 0))
                 elif kind == "overlap":
                     self.run_lbl.setText(self.run_lbl.text().rstrip(".") +
@@ -418,6 +425,7 @@ class CleanTab(QtWidgets.QWidget):
                     self.refresh_queue()
                 elif kind == "done":
                     self._set_running(False)
+                    self._notify_done(payload)
                     if payload == "queue":
                         self.set_prefix = ""
                         self.job_state = {k: v for k, v in self.job_state.items() if v != "running"}
@@ -426,6 +434,21 @@ class CleanTab(QtWidgets.QWidget):
             pass
         if lines:
             self._append("\n".join(lines))
+
+    def _notify_done(self, mode):
+        """Cleaning (one set or the queue) is over: tell the desktop if it took a while."""
+        run, self._run = getattr(self, "_run", None), None
+        if not run or mode not in ("fix", "queue"):
+            return                                       # estimates and watching don't notify
+        msg = run["summary"] or "Done."
+        stopped = msg.startswith(("Stopped", "Queue stopped"))
+        failed = "failed" in msg or "Error" in msg
+        if run["flagged"]:
+            msg += f"\nBlur check: {run['flagged']} photo{'s' if run['flagged'] != 1 else ''} flagged - see the Review tab."
+        elif run["flagged"] == 0:
+            msg += "\nBlur check: no blurry photos."
+        title = ("Cleaning stopped" if stopped else "Clean queue finished" if mode == "queue" else "Cleaning finished")
+        self.notice.emit(title, msg, time.time() - run["t0"], stopped or failed)
 
     def busy(self):
         return self.runner.busy
