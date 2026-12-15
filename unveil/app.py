@@ -277,7 +277,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def busy_tasks(self):
         """[(what, finishes_by_itself)] from every tab."""
         out = []
-        for tab in (self.clean, self.library, self.review, self.develop, self.combine):
+        for tab in (self.clean, self.library, self.review, self.develop, self.combine, self.settings_tab):
             try:
                 out += tab.busy_tasks()
             except Exception as e:                       # never block closing on a check
@@ -367,6 +367,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.review.stop.set()                    # "now": stop what can be stopped
                 self.library.import_stop.set()
                 self.library.batch_stop.set()
+                self.settings_tab.maplearn.stop.set()
                 if self.develop._video_stop is not None:
                     self.develop._video_stop.set()
         self._upgrade_stop.set()                  # the quiet blur-check update picks up next time

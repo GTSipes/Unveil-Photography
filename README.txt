@@ -18,6 +18,15 @@ Setting up on a computer (Windows 10/11)
 Setting up on Linux (Fedora, also Debian/Ubuntu)
   In a terminal in this folder:  bash install.sh   (see README-Linux.md)
 
+New in 1.6.4
+  - Settings > Hot-pixel map training: Unveil can keep the hot-pixel map up to date
+    from your own RAW photos. "Learn from new photos" reads the photos in the chosen
+    folders that it hasn't read before (they are never changed), notes their hot
+    photosites, and suggests additions: only spots that keep coming back across
+    several shooting sessions, and only if the suggestion also holds up on photos it
+    didn't learn from. "Update the map" adds them (a backup of the old map is kept;
+    "Undo last update" puts it back). Lens-cap shots at high ISO help most.
+
 New in 1.6.3
   - A start-up window appears as soon as Unveil is launched, with a progress bar
     and a line saying what is loading (numpy and OpenCV, the cleaning engine, the

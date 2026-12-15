@@ -153,6 +153,11 @@ class SettingsTab(QtWidgets.QWidget):
         s.row(self.test_btn, self.test_lbl, label="Self-test")
         lay.addWidget(s)
 
+        from .maplearn_panel import MapLearnSection
+        self.maplearn = MapLearnSection(self)
+        self.maplearn.status.connect(self.status)
+        lay.addWidget(self.maplearn)
+
         s = Section("Blur check", key="settings:blur")
         from .core import F
         det, kind = F.face_detector()
@@ -181,6 +186,9 @@ class SettingsTab(QtWidgets.QWidget):
                      f"Python {sys.version.split()[0]}", wrap=False)
         lay.addWidget(about)
         lay.addStretch(1)
+
+    def busy_tasks(self):
+        return self.maplearn.busy_tasks()
 
     def _check_tools(self):
         """Ask both programs for their version (in the background)."""

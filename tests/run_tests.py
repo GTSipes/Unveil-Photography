@@ -2088,6 +2088,121 @@ def _():
     return f"{len(seen)} steps; {summary[-40:]}"
 
 
+def _ml_store(folder, warm_prob=0.3, n_sess=4, per=40, seed=1):
+    """A map-training store filled with made-up photos: random specks plus 30 recurring warm photosites."""
+    import os
+    import ir_maplearn as ML
+    rng = np.random.default_rng(seed)
+    W_, H_ = 400, 200
+    npx = W_ * H_
+    warm = rng.choice(npx, 30, replace=False)
+    st = ML.Store(folder / "store")
+    t0 = 1.79e9
+    for s in range(n_sess):
+        for i in range(per):
+            p = folder / f"s{s}_{i}.NEF"
+            p.write_bytes(b"x" * (i + 1 + 100 * s))
+            os.utime(p, (t0 + s * 86400 + i * 30,) * 2)
+            iso = 6400 if i % 3 else 400
+            lin = rng.choice(npx, 200 if iso == 6400 else 10, replace=False)
+            w = warm[rng.random(30) < (warm_prob if iso == 6400 else warm_prob / 4)]
+            lin = np.unique(np.r_[lin, w, [10 * W_ + 10]]).astype(np.int32)
+            st.add(p, "raw_400x200", lin, np.full(len(lin), 80, np.int16), iso, 0.1)
+    st.flush()
+    return warm
+
+
+@check("map training: recurring hot photosites are found, checked on unseen photos, applied and undone")
+def _():
+    import ir_maplearn as ML
+    d = TMP / "maplearn"
+    d.mkdir(exist_ok=True)
+    perm = np.zeros((200, 400), bool)
+    perm[10, 10] = True
+    H.save_map(d / "map.npz", {"raw_400x200": perm, "raw_400x200" + H.INTERMITTENT: np.zeros((200, 400), bool)},
+               {"made": "test"})
+    warm = _ml_store(d)
+    st = ML.Store(d / "store")                              # read back from disk
+    assert len(st.frames) == 160 and "4 shooting sessions" in st.summary(), st.summary()
+    pr = ML.propose(st, H.load_map(d / "map.npz")[0])
+    assert pr["ok"], pr["text"]
+    inter = pr["maps"]["raw_400x200" + H.INTERMITTENT].ravel()
+    found, false = int(inter[warm].sum()), int(inter.sum() - inter[warm].sum())
+    assert found >= 28 and false == 0, (found, false, pr["text"])
+    bak = ML.apply(pr, d / "map.npz", d / "bak")
+    m, meta = H.load_map(d / "map.npz")
+    assert int(m["raw_400x200" + H.INTERMITTENT].sum()) == found and m["raw_400x200"][10, 10]
+    assert any(k.startswith("learned_") for k in meta) and meta["made"] == "test" and bak.is_file()
+    assert ML.undo(d / "map.npz", d / "bak") is not None
+    assert int(H.load_map(d / "map.npz")[0]["raw_400x200" + H.INTERMITTENT].sum()) == 0
+    # photos with only random specks: nothing is offered
+    d2 = TMP / "maplearn_noise"
+    d2.mkdir(exist_ok=True)
+    _ml_store(d2, warm_prob=0.0, seed=2)
+    pr2 = ML.propose(ML.Store(d2 / "store"), H.load_map(d / "map.npz")[0])
+    assert not pr2["ok"] and pr2["maps"] is None, pr2["text"]
+    # too few sessions: nothing is offered
+    d3 = TMP / "maplearn_few"
+    d3.mkdir(exist_ok=True)
+    _ml_store(d3, n_sess=2, seed=3)
+    pr3 = ML.propose(ML.Store(d3 / "store"), H.load_map(d / "map.npz")[0])
+    assert not pr3["ok"] and "Not enough" in pr3["text"], pr3["text"]
+    return f"{found}/30 recurring photosites found, 0 false; random-only and 2-session stores offer nothing"
+
+
+@check("map training: Settings section checks, updates and undoes the map (needs Qt)")
+def _():
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        raise _Skip("PySide6 not installed here")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    from unveil import maplearn_panel as MP
+    from unveil.app import MainWindow
+    d = TMP / "maplearn_ui"
+    d.mkdir(exist_ok=True)
+    H.save_map(d / "map.npz", {"raw_400x200": np.zeros((200, 400), bool)}, {})
+    _ml_store(d / "data")
+    real = (MP.store_dir, MP.map_path, QtWidgets.QMessageBox.question)
+    MP.store_dir = lambda: d / "data" / "store"
+    MP.map_path = lambda: d / "map.npz"
+    QtWidgets.QMessageBox.question = staticmethod(lambda *a, **k: QtWidgets.QMessageBox.Yes)
+    w = MainWindow()
+    try:
+        sec = w.settings_tab.maplearn
+        sec._refresh_info()
+        assert "160 RAW photos" in sec.info.text(), sec.info.text()
+
+        def wait(cond, secs=30):
+            t = time.time()
+            while not cond() and time.time() - t < secs:
+                app.processEvents()
+                time.sleep(0.02)
+        sec.start_check()
+        wait(lambda: sec.running is None)
+        assert sec.apply_btn.isEnabled(), sec.report.toPlainText()
+        sec.apply()
+        m, _ = H.load_map(d / "map.npz")
+        n = int(m["raw_400x200" + H.INTERMITTENT].sum())
+        assert n >= 28 and "Map updated" in sec.report.toPlainText() and sec.undo_btn.isEnabled()
+        sec.undo()
+        assert "raw_400x200" + H.INTERMITTENT not in H.load_map(d / "map.npz")[0]
+        # a scan of a folder without RAW photos finishes and reports
+        sec.folders.clear()
+        sec.folders.addItem(str(d / "empty"))
+        (d / "empty").mkdir(exist_ok=True)
+        sec.start_scan()
+        assert w.busy_tasks() or sec.running is None
+        wait(lambda: sec.running is None)
+        assert "Read 0 new photos" in sec.report.toPlainText(), sec.report.toPlainText()
+    finally:
+        MP.store_dir, MP.map_path, QtWidgets.QMessageBox.question = real
+        w.server.close()
+        w.deleteLater()
+        app.processEvents()
+    return f"{n} photosites added through the Settings section, then undone"
+
+
 @check("every built-in look copes with black, white, flat, dark and tiny photos")
 def _():
     import warnings
