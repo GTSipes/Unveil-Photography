@@ -35,6 +35,10 @@ Your settings, looks, queue, blur models and remembered edits live in `%APPDATA%
 
 Every release is a tagged commit, starting with the Tk program it grew out of (`v0.9-tk`) and going up to the latest Unveil release. See the repository's tags, or `git log` for what changed in each.
 
+## Licence
+
+Unveil is free software under the GNU General Public License v3.0; see [LICENSE](LICENSE).
+
 ## Third-party parts
 
 - `Models/face_detection_yunet_2023mar.onnx`: YuNet face detector from [OpenCV Zoo](https://github.com/opencv/opencv_zoo) (MIT licence).
